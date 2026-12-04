@@ -1,106 +1,30 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>LeRobot Launch Lab</title>
-<link rel="stylesheet" href="/vendor/xterm.css" />
-<link rel="stylesheet" href="/styles.css" />
-</head>
-<body>
+<!DOCTYPE html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Launch Lab</title>
+    <meta name="description" content="Calibrate, teleoperate, record, train and run your SO-101 arms from the browser." />
+    <meta name="theme-color" content="#0B1628" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 
-<div class="app">
+    <meta property="og:title" content="Launch Lab" />
+    <meta property="og:description" content="Calibrate, teleoperate, record, train and run your SO-101 arms from the browser." />
+    <meta property="og:type" content="website" />
+    <script>
+      // Apply the saved theme before first paint so the page never flashes.
+      try {
+        var t = localStorage.getItem("launch-lab-theme") || "dark";
+        if (t === "system") t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        document.documentElement.classList.remove("light", "dark");
+        document.documentElement.classList.add(t);
+      } catch (e) {}
+    </script>
+    <script type="module" crossorigin src="/assets/index-P0uYfWxV.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-DL5LFutE.css">
+  </head>
 
-  <header class="topbar">
-    <div class="brand">
-      <img src="/img/logo.png" alt="" class="brand-logo" />
-      <div class="brand-text">
-        <div class="brand-title">LeRobot Launch Lab</div>
-        <div class="brand-rank" id="rank-label">Rookie Roboticist</div>
-      </div>
-    </div>
-
-    <div class="xp-block">
-      <div class="xp-row">
-        <span id="xp-label">0 XP</span>
-        <span id="progress-label">0 / 8 quests</span>
-      </div>
-      <div class="xp-bar-track">
-        <div class="xp-bar-fill" id="xp-bar-fill"></div>
-      </div>
-    </div>
-
-    <div class="topbar-actions">
-      <a id="view-3d-btn" class="btn btn-ghost" href="http://localhost:8000/viewer.html" target="_blank" rel="noopener">
-        <span class="icon" data-icon="cube"></span> View 3D
-      </a>
-      <span class="conn-dot" id="conn-dot" title="connecting..."></span>
-    </div>
-  </header>
-
-  <main class="stage">
-
-    <section id="view-launcher" class="view view-launcher hidden">
-      <div class="hint-card" style="max-width: 520px; margin: 10vh auto;">
-        <p style="margin-top: 0;">
-          Launch Lab needs to run <strong>on your own computer</strong> -- it installs
-          software, reads your USB ports, and prompts for sudo, none of which a hosted
-          page can do on your behalf. This page is just the entry point.
-        </p>
-        <p>1. Open a terminal on the machine your robot is plugged into, pick your OS, and paste the command (installs everything needed, then starts it -- first run downloads a few GB, be patient):</p>
-        <div class="arm-tabs" style="margin-bottom: 8px;">
-          <div class="arm-tab follower selected" id="launcher-tab-mac" data-cmd="curl -fsSL https://pearllelab.web.app/install.sh | bash">macOS / Linux</div>
-          <div class="arm-tab leader" id="launcher-tab-win" data-cmd="irm https://pearllelab.web.app/install.ps1 | iex">Windows</div>
-        </div>
-        <pre style="background: var(--bg2, #0d1420); padding: 10px; border-radius: 6px; overflow-x: auto;"><code id="launcher-cmd">curl -fsSL https://pearllelab.web.app/install.sh | bash</code></pre>
-        <p id="launcher-win-note" class="hint-card hidden" style="font-size: 0.85em;">
-          Windows note: runs natively, no WSL/Linux needed. Paste into PowerShell.
-        </p>
-        <p>2. It'll open automatically once ready. Already installed? Just click below:</p>
-        <a id="launcher-link" class="btn btn-primary btn-block" href="#">Open Launch Lab on this computer</a>
-        <p class="hint-card" style="margin-top: 14px; font-size: 0.85em;">
-          If nothing happens, the local helper isn't running yet, or it's on a
-          different port -- add <code>?host=127.0.0.1:PORT</code> to this page's URL.
-        </p>
-      </div>
-    </section>
-
-    <section id="view-map" class="view view-map">
-      <div class="quest-path" id="quest-path"></div>
-    </section>
-
-    <section id="view-level" class="view view-level hidden">
-      <button class="btn btn-ghost back-btn" id="back-btn">&larr; Quest Map</button>
-
-      <div class="level-head">
-        <div class="level-kicker" id="level-kicker">LEVEL</div>
-        <h1 id="level-title">Level title</h1>
-        <p id="level-subtitle" class="level-subtitle"></p>
-      </div>
-
-      <div class="level-body">
-        <div class="level-panel" id="level-panel"><!-- injected per-level controls --></div>
-
-        <div class="term-panel">
-          <div class="term-header">
-            <span class="term-dot" id="term-dot"></span>
-            <span class="term-title">LIVE TERMINAL</span>
-            <span class="term-hint">type directly into it — arrow keys, Ctrl-C, sudo prompts all work</span>
-            <button class="btn btn-stop hidden" id="stop-btn">■ Stop</button>
-          </div>
-          <div id="terminal" class="terminal"></div>
-        </div>
-      </div>
-    </section>
-
-  </main>
-</div>
-
-<div id="toast-root" class="toast-root"></div>
-<canvas id="confetti-canvas" class="confetti-canvas"></canvas>
-
-<script src="/vendor/xterm.js"></script>
-<script src="/vendor/xterm-addon-fit.js"></script>
-<script src="/app.js"></script>
-</body>
+  <body>
+    <div id="root"></div>
+  </body>
 </html>

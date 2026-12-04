@@ -10,18 +10,18 @@ Launch Lab is a friendly helper app for setting up a real robot arm (the SO-101)
 teaching it to do tasks — without needing to memorize or type long, complicated
 commands in a computer terminal.
 
-Think of it like a **video game map**. Each step you need to do — installing
-software, finding your robot's plugs, calibrating the joints, teaching it a task — is
-one "level" on the map. You click a level, press a button, follow the instructions on
-screen, and move to the next one. That's it.
+Every step (finding your robot's plugs, calibrating the joints, recording
+demonstrations, training and running a model) is a page in your browser with clear
+buttons and live feedback from the arm.
 
 ## Where this started
 
 Setting up a robot arm the normal way means typing many long commands into a
 terminal, in exactly the right order, with no mistakes. That's hard for someone doing
 it for the very first time. Launch Lab was built to turn that whole process into
-something anyone can follow — click, read, do what it says, click next — while still
-giving you a **real terminal** underneath, so nothing is hidden or faked.
+something anyone can follow — click, read, do what it says, click next. It now works
+like Hugging Face's LeLab: the app talks to LeRobot directly, so there are no prompts
+to answer in a terminal.
 
 ## What you need before you start
 
@@ -53,48 +53,85 @@ just opens the app — it won't download everything from scratch a second time.
 
 ## How to use it
 
-Once it's open, you'll see a map with 8 levels:
+Everything happens in the browser, with no keyboard prompts and no terminal to type
+into. The top bar holds the arm you are working with; the dock at the bottom walks the
+loop from left to right: **Bench, Setup, Drive, Data, Train, Models**. The Bench shows a
+live 3D model of the arm and tells you the next step.
 
-![Quest map with 8 levels](docs/screenshots/quest-map.png)
+1. **Pick your arm.** Use the arm switcher in the top bar to choose an arm or name a new
+   one. Each arm remembers its leader and follower ports, calibration and cameras.
+2. **Set it up.** Open **Setup**. Choose Leader or Follower and its port (**Find** works
+   out which USB port is which arm).
+   - **Motor IDs** (once per new arm): Launch Lab first reads the motors on the cable.
+     If they already answer at their IDs, it marks them done and you go straight to
+     calibrating. Otherwise, plug in one motor at a time, starting at the gripper, and
+     press the button. The 3D arm lights up the motor to plug in next. If
+     a motor isn't found, fix the cable and retry that motor; the ones already done
+     stay done.
+   - **Calibrate**: put the arm in the middle of its range, start, move every joint
+     end to end while the range bars fill, then save. Do the leader, then the follower.
+3. **Drive.** Move the leader arm by hand and the follower copies you. The 3D arm
+   follows live, with joint angles and camera feeds beside it. To drive another way,
+   press **Method** at the end of the dock (see below).
+4. **Record.** In **Data**, press **Record new**, name the dataset, describe the task and
+   record episodes. You can end an episode early or re-record it.
+5. **Browse.** Open any dataset to watch its episodes camera by camera, see the joint
+   motion trace, replay an episode on the arm, fix task names, merge datasets or
+   upload to the Hugging Face Hub.
+6. **Train.** Choose a dataset and a policy (ACT, Diffusion, SmolVLA, Pi0 and more) and
+   watch the logs and loss curve live. Training runs on this computer.
+7. **Run your model.** In **Models**, press play on a trained checkpoint and let it
+   drive the follower arm. Turn on **Let me correct it** to pause the model when it goes
+   wrong and show the right move with the leader arm; those corrections are saved as a
+   dataset you can train on.
+8. **Community.** The people icon in the top bar opens the Pearl Labs community: shared
+   datasets you can add to your own with one press, and discussions. Sign in with Google
+   to share or post.
 
-1. **Install** — gets all the software ready.
+### Ways to drive the arm
 
-   ![Install level screen](docs/screenshots/install.png)
-2. **Find Ports** — figures out which USB plug is which arm.
+**Method** in the dock sets how Drive and recording move the follower. Every method
+records the same state, action, camera and task data, so datasets mix freely.
 
-   ![Find Ports level screen](docs/screenshots/find-ports.png)
-3. **Set IDs** — gives each motor in the arm a name/number so the computer can talk
-   to it individually.
+| Method | What you do | Needs |
+| --- | --- | --- |
+| Leader arm | Move the leader by hand | Both arms set up |
+| Keyboard | Hold a key: the top-row key raises a joint, the key below lowers it. Space stops | Follower |
+| Gamepad | Sticks, D-pad and triggers. Test each axis with driving off first | Follower, a gamepad |
+| On-screen controls | Sliders and hold buttons, touch friendly | Follower |
+| Phone | Scan a pairing code on a phone on the same Wi-Fi | Follower |
+| Scripted moves | Save poses, play them back in order or on repeat | Follower |
 
-   ![Set IDs level screen](docs/screenshots/set-ids.png)
-4. **Calibrate** — teaches the robot the full range each joint can move.
+Without the leader arm the follower moves at a capped speed (35% to start), stays
+inside its calibrated range, never takes a big step at once, and stops on its own if
+the controls go quiet, for example a released key, a closed tab or lost Wi-Fi.
 
-   ![Calibrate level screen](docs/screenshots/calibrate.png)
-5. **Teleoperate** — you move the leader arm with your hand, and the follower arm
-   copies you in real time.
+Hand-guiding the SO-101, VR tracking and simulation are listed in the menu with the
+reason they aren't offered: the SO-101's geared servos shouldn't be forced by hand, VR
+needs extra hardware and an arm solver, and simulated data has to be converted first.
 
-   ![Teleoperate level screen](docs/screenshots/teleoperate.png)
-6. **Record** — you demonstrate a task (like picking up an object) several times, and
-   the app saves those demonstrations.
-
-   ![Record level screen](docs/screenshots/record.png)
-7. **Train** — turns your recorded demonstrations into an AI "brain" for the robot.
-8. **Evaluate** — lets the trained AI control the robot by itself, and checks how
-   well it does.
-
-   ![Evaluate level screen](docs/screenshots/evaluate.png)
-
-You can do the levels in order, or jump around freely — whatever you need. Each
-level has clear buttons and a live terminal underneath, so you can always see exactly
-what's happening.
+New to it? Press **Tour** in the top bar for a guided walkthrough.
 
 ## If something goes wrong
 
-Every level has a real terminal, so if something fails, you'll see the actual message
-explaining why — not just "error." Read it, it usually tells you exactly what to fix
-(for example, "plug in your camera" or "reconnect the USB cable"). If a step still
-doesn't make sense, that terminal output is also the most useful thing to share when
+Each page explains what failed and what to do next, for example "reconnect the USB
+cable" or "close anything else using the serial port". The window that is running
+Launch Lab also prints the full log, which is the most useful thing to share when
 asking for help.
+
+## For developers
+
+- The UI lives in `launch-lab-ui/` (React, Vite, Tailwind). `npm run build` writes the
+  bundle into `src/lerobot/robots/launch_lab/static/`, which the Python server serves
+  and Firebase Hosting publishes as the landing page.
+- `lerobot-launch-lab --dev` runs the Vite dev server on :8080 with an auto-reloading API
+  on :8000.
+- The community uses Firebase project `pearllelab`: Firestore for listings and
+  discussions, Cloud Storage for dataset zips, Google sign-in. Rules are in
+  `firestore.rules` and `storage.rules`; publish them with
+  `firebase deploy --only firestore:rules,storage`.
+- The server and its features are ported from LeLab (Apache-2.0) onto the LeRobot
+  bundled in this repo. Tests: `pytest tests/launch_lab`; UI tests: `npx vitest run`.
 
 ---
 

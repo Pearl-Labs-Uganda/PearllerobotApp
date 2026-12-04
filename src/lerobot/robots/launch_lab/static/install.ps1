@@ -62,7 +62,9 @@ function Install-LaunchLab {
     Set-Location $installDir
 
     Write-Host "-- Installing dependencies (first run downloads a few GB -- torch, opencv, etc. Grab a coffee.)"
-    uv sync --quiet
+    # feetech: the SO-101 motor SDK. core_scripts: datasets, cameras, recording.
+    # training: accelerate + wandb for the Train page.
+    uv sync --quiet --extra feetech --extra core_scripts --extra training
 
     Write-Host "-- Starting Launch Lab..."
     $env:LAUNCH_LAB_OPEN_BROWSER = "1"

@@ -1,0 +1,116 @@
+@import "@fontsource-variable/space-grotesk";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Launch Lab: brand tokens live in tailwind.config.ts (CSS variables per theme). */
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "cv11", "ss01";
+    min-height: 100dvh;
+    background-image:
+      radial-gradient(60rem 40rem at -10% -15%, var(--glow-orange), transparent 60%),
+      radial-gradient(56rem 44rem at 110% 115%, var(--glow-blue), transparent 60%),
+      radial-gradient(var(--dots) 1px, transparent 1.4px);
+    background-size: auto, auto, 22px 22px;
+    background-attachment: fixed;
+  }
+
+  h1, h2, h3, h4 {
+    @apply font-display;
+    letter-spacing: -0.015em;
+  }
+
+  ::selection {
+    background: rgb(239 134 51 / 0.32);
+  }
+
+  :focus-visible {
+    outline-color: rgb(239 134 51);
+  }
+
+  /* Numbers that update live (joint angles, episode counters, metrics) do not jitter. */
+  .tabular-nums, [class*="font-mono"] {
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: rgb(var(--l-n-600) / 0.7);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  @media (hover: none) {
+    button:active, a:active, [role="button"]:active { filter: brightness(0.92); }
+  }
+}
+
+@layer components {
+  /* A full-height page that lets the wallpaper show through. */
+  .lab-page {
+    @apply min-h-screen bg-transparent text-white;
+  }
+
+  /* Frosted surface for anything that floats over content: bars, menus, dialogs. */
+  .glass {
+    background-color: rgb(var(--glass-fill) / var(--glass-alpha));
+    -webkit-backdrop-filter: blur(40px) saturate(150%);
+    backdrop-filter: blur(40px) saturate(150%);
+    border: 1px solid rgb(var(--glass-edge) / var(--glass-edge-alpha));
+    box-shadow: var(--shadow-glass);
+  }
+
+  .glass-strong {
+    background-color: rgb(var(--glass-fill) / 0.86);
+    -webkit-backdrop-filter: blur(40px) saturate(150%);
+    backdrop-filter: blur(40px) saturate(150%);
+    border: 1px solid rgb(var(--glass-edge) / var(--glass-edge-alpha));
+    box-shadow: var(--shadow-glass);
+  }
+
+  /* Small frosted chip: status pills, counters, the floating day/step label. */
+  .glass-chip {
+    background-color: rgb(var(--glass-fill) / 0.55);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+    backdrop-filter: blur(16px) saturate(150%);
+    border: 1px solid rgb(var(--glass-edge) / 0.12);
+    box-shadow: var(--shadow-lift);
+  }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass, .glass-strong, .glass-chip { background-color: rgb(var(--glass-fill) / 0.96); }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass, .glass-strong, .glass-chip {
+    background-color: rgb(var(--glass-fill));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

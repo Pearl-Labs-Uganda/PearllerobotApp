@@ -1,719 +1,1645 @@
-"""FastAPI app: serves the frontend, exposes a small REST API to start quest
-actions, and two WebSocket channels:
-
-  /ws/term/{session_id}  -- raw PTY input/output for one running command
-  /ws/events             -- structured game-state events (XP, level-complete,
-                             motor checklist, install progress, error tips)
-"""
-
-from __future__ import annotations
+# Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import asyncio
-import dataclasses
+import contextlib
+import glob
 import json
+import logging
 import os
-import re
+import queue
 import subprocess
-import uuid
+import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any
-from urllib import request as urllib_request
+from typing import Annotated, Any, Literal
 
-try:
-    import websockets
-except ImportError:  # pragma: no cover - optional dependency in some environments
-    websockets = None
-
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
+from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response
+from starlette.types import Scope
 
-from lerobot.robots.launch_lab import commands
-from lerobot.robots.launch_lab.pty_session import PtySession, strip_ansi
-from lerobot.robots.launch_lab.quest_state import LEVEL_TITLES, LEVELS, AppState
-from lerobot.robots.setup_quest_utils import detect_error_suggestion
+# Import our custom recording functionality
+from . import camera_reference, community, datasets as dataset_browser, record as _record
 
-STATIC_DIR = Path(__file__).parent / "static"
-
-# This server can run purely locally (the `lerobot-launch-lab` CLI serves both the
-# frontend and this API from the same origin) or as a "local helper" behind a
-# separately-hosted frontend (e.g. Firebase Hosting) -- the PTY/USB/sudo access this
-# app needs only makes sense on the machine actually running the robot, so the API
-# always stays local; only the static page may be hosted elsewhere. In that split
-# setup the hosted page is cross-origin from this server's point of view, so both
-# REST (CORS) and the two WebSocket endpoints (which CORS does NOT cover -- browsers
-# don't apply CORS preflight to WebSocket handshakes) need an explicit origin
-# allow-list, or any website open in another tab could drive this machine's terminal.
-_DEFAULT_ORIGINS = (
-    "http://localhost:8090,http://127.0.0.1:8090,"
-    "https://pearllelab.web.app,https://pearllelab.firebaseapp.com"
+# Import our custom calibration functionality
+from .calibrate import CalibrationRequest, calibration_manager
+from .episode_media import DatasetNotFoundError, EpisodeNotFoundError
+from .jobs import (
+    JobAlreadyRunningError,
+    JobNotFoundError,
+    JobNotRunningError,
+    JobTarget,
+    job_registry,
 )
-ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("LAUNCH_LAB_ALLOWED_ORIGINS", _DEFAULT_ORIGINS).split(",") if o.strip()]
+from .motor_setup import MotorSetupRequest, motor_setup_manager
+from .record import (
+    DatasetInfoRequest,
+    RecordingRequest,
+    UploadRequest,
+    handle_delete_dataset,
+    handle_exit_early,
+    handle_get_dataset_info,
+    handle_recording_status,
+    handle_rerecord_episode,
+    handle_start_recording,
+    handle_stop_recording,
+    handle_upload_dataset,
+)
+from .remote import origin_allowed, remote_server, serve_control_socket
+from .replay import (
+    ReplayRequest,
+    handle_replay_status,
+    handle_start_replay,
+    handle_stop_replay,
+)
+from .rollout import (
+    InferenceRequest,
+    handle_hil_command,
+    handle_inference_status,
+    handle_start_inference,
+    handle_stop_inference,
+)
 
-app = FastAPI(title="LeRobot Launch Lab")
+# Import our custom teleoperation functionality
+from .teleoperate import (
+    TeleoperateRequest,
+    handle_get_joint_positions,
+    handle_start_teleoperation,
+    handle_stop_teleoperation,
+    handle_teleoperation_status,
+)
+
+# Training is now job-based; see app/jobs.py.
+from .train import TrainingRequest
+from .update import handle_run_update, handle_update_check
+from .utils import config
+from .utils.config import (
+    FOLLOWER_CONFIG_PATH,
+    LEADER_CONFIG_PATH,
+    delete_robot_record,
+    detect_port_after_disconnect,
+    find_available_ports,
+    find_robot_port,
+    get_default_robot_port,
+    get_robot_record,
+    get_saved_robot_port,
+    is_robot_record_clean,
+    is_valid_robot_name,
+    list_robot_records,
+    save_robot_port,
+    save_robot_record,
+)
+from .utils.hf_auth import cached_whoami, handle_hf_auth_status, handle_hf_login, shared_hf_api
+from .utils.system import (
+    handle_get_cuda_status,
+    handle_get_policy_extra,
+    handle_get_training_extra,
+    handle_install_policy_extra,
+    handle_install_policy_extra_status,
+    handle_install_training_extra,
+    handle_install_training_extra_status,
+    warn_if_cuda_mismatch,
+)
+
+# Windows consoles often use a legacy code page (cp1252) that can't encode the
+# emoji used in log/print output; an unhandled UnicodeEncodeError inside an
+# endpoint then turns into a 500 and hides the real error from the frontend.
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        with contextlib.suppress(Exception):
+            _stream.reconfigure(errors="replace")
+
+# Set up logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+class StartTrainingBody(BaseModel):
+    """Wrapping body for POST /jobs/training. Adds optional target spec."""
+
+    config: TrainingRequest
+    target: JobTarget | None = None
+
+    @classmethod
+    def from_legacy(cls, raw: dict) -> "StartTrainingBody":
+        """Accept the old request shape (TrainingRequest fields at top level)
+        as well as the new shape ({config: ..., target: ...}).
+        """
+        if "config" in raw and isinstance(raw["config"], dict):
+            return cls.model_validate(raw)
+        # Legacy: top-level training fields, no target.
+        return cls(config=TrainingRequest.model_validate(raw))
+
+
+class MergeDatasetsRequest(BaseModel):
+    source_repo_ids: list[str]
+    output_name: str
+
+
+class EpisodeTaskRequest(BaseModel):
+    repo_id: str
+    task: Annotated[str, Field(min_length=1)]
+    # None sets the task of every episode.
+    episode_index: Annotated[int, Field(ge=0)] | None = None
+
+
+class MoveEpisodesRequest(BaseModel):
+    repo_id: str
+    episode_indices: list[Annotated[int, Field(ge=0)]] = Field(min_length=1)
+    output_name: str | None = None
+    target_repo_id: str | None = None
+
+
+# Cache for HF Jobs hardware flavors (5-minute TTL)
+_flavors_cache: dict = {"data": None, "fetched_at": 0.0}
+_FLAVOR_CACHE_TTL_SECONDS = 300.0
+
+
+app = FastAPI(title="Launch Lab")
+
+# The UI is served from this same origin, so CORS only matters for the Vite dev
+# server (:8080). Never allow every origin: this API moves real motors, and any web
+# page open in another tab could otherwise drive the arms through localhost.
+# LAUNCH_LAB_ALLOWED_ORIGINS (comma-separated) adds origins when needed.
+_EXTRA_ORIGINS = [o.strip() for o in os.environ.get("LAUNCH_LAB_ALLOWED_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_methods=["GET", "POST"],
+    allow_origins=_EXTRA_ORIGINS,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
+    allow_credentials=False,
+    allow_methods=["*"],
     allow_headers=["*"],
-    # A public HTTPS page (Firebase Hosting) fetching a loopback address (this local
-    # helper) triggers Chrome's Private Network Access preflight on top of normal CORS
-    # -- without opting in here, Chrome blocks the request regardless of the Origin
-    # allow-list above.
-    allow_private_network=True,
 )
 
-state = AppState()
+# The built UI (launch-lab-ui/ -> `npm run build`) ships inside the package.
+FRONTEND_DIST = Path(__file__).parent / "static"
 
 
-def _origin_allowed(websocket: WebSocket) -> bool:
-    """Reject cross-origin WebSocket handshakes from anywhere not on the allow-list.
+class ConnectionManager:
+    def __init__(self):
+        self.active_connections: list[WebSocket] = []
+        self.broadcast_queue = queue.Queue()
+        # Latest-wins slot for live joint frames. Joint updates supersede one
+        # another, so a slow consumer must never make them pile up in the
+        # queue — otherwise the 3D view drifts further and further behind the
+        # real robot as the backlog grows.
+        self._latest_joint_frame: dict[str, Any] | None = None
+        self.broadcast_thread = None
+        self.is_running = False
+        # Guards `active_connections` since the broadcast worker thread also
+        # mutates it on send failure.
+        self._connections_lock = threading.Lock()
 
-    A missing Origin header means a non-browser client (curl, tests, another local
-    script) -- those can't be a drive-by webpage, so they're let through.
-    """
-    origin = websocket.headers.get("origin")
-    return origin is None or origin in ALLOWED_ORIGINS
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        with self._connections_lock:
+            self.active_connections.append(websocket)
+            count = len(self.active_connections)
+        logger.info(f"WebSocket connected. Total connections: {count}")
 
+        if not self.is_running:
+            self.start_broadcast_thread()
 
-# ── event broadcast plumbing ────────────────────────────────────
+    def disconnect(self, websocket: WebSocket):
+        with self._connections_lock:
+            if websocket in self.active_connections:
+                self.active_connections.remove(websocket)
+                count = len(self.active_connections)
+                logger.info(f"WebSocket disconnected. Total connections: {count}")
+            else:
+                count = len(self.active_connections)
 
-_event_clients: set[WebSocket] = set()
-_main_loop: asyncio.AbstractEventLoop | None = None
+        if count == 0 and self.is_running:
+            self.stop_broadcast_thread()
 
+    def start_broadcast_thread(self):
+        """Start the background thread for broadcasting data"""
+        if self.is_running:
+            return
 
-def _broadcast(event: dict[str, Any]) -> None:
-    if _main_loop is None:
-        return
-    asyncio.run_coroutine_threadsafe(_broadcast_async(event), _main_loop)
+        self._latest_joint_frame = None
+        self.is_running = True
+        self.broadcast_thread = threading.Thread(target=self._broadcast_worker, daemon=True)
+        self.broadcast_thread.start()
+        logger.info("📡 Broadcast thread started")
 
+    def stop_broadcast_thread(self):
+        """Stop the background thread"""
+        self.is_running = False
+        if self.broadcast_thread:
+            self.broadcast_thread.join(timeout=1.0)
+            logger.info("📡 Broadcast thread stopped")
 
-async def _broadcast_async(event: dict[str, Any]) -> None:
-    dead = []
-    for ws in list(_event_clients):
+    def _broadcast_worker(self):
+        """Background worker thread for broadcasting WebSocket data"""
+        import asyncio
+
+        # Create a new event loop for this thread
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
         try:
-            await ws.send_json(event)
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        _event_clients.discard(ws)
+            while self.is_running:
+                try:
+                    # Send the freshest joint frame first (latest-wins slot).
+                    # A frame published between the read and the reset below is
+                    # dropped; the next one is ~33ms away and supersedes it.
+                    frame = self._latest_joint_frame
+                    if frame is not None:
+                        self._latest_joint_frame = None
+                        if self.active_connections:
+                            loop.run_until_complete(self._send_to_all_connections(frame))
 
+                    # Get data from queue with a short timeout so joint frames
+                    # are polled frequently enough to stay real-time.
+                    data = self.broadcast_queue.get(timeout=0.02)
+                    if data is None:  # Poison pill to stop
+                        break
 
-state.set_broadcast(_broadcast)
+                    # Broadcast to all connections
+                    if self.active_connections:
+                        loop.run_until_complete(self._send_to_all_connections(data))
 
+                except queue.Empty:
+                    continue
+                except Exception as e:
+                    logger.error(f"Error in broadcast worker: {e}")
 
-@app.on_event("startup")
-async def _on_startup() -> None:
-    global _main_loop
-    _main_loop = asyncio.get_running_loop()
+        finally:
+            loop.close()
 
-
-@app.websocket("/ws/events")
-async def ws_events(websocket: WebSocket) -> None:
-    if not _origin_allowed(websocket):
-        await websocket.close(code=1008)
-        return
-    await websocket.accept()
-    _event_clients.add(websocket)
-    await websocket.send_json(state.snapshot())
-    try:
-        while True:
-            await websocket.receive_text()  # events channel is server -> client only
-    except WebSocketDisconnect:
-        pass
-    finally:
-        _event_clients.discard(websocket)
-
-
-# ── session registry ─────────────────────────────────────────────
-
-_SESSION_HELPER_URL = (os.environ.get("LAUNCH_LAB_HELPER_URL") or os.environ.get("LAUNCH_LAB_REMOTE_HELPER_URL") or "").rstrip("/")
-_REMOTE_HELPER_ENABLED = bool(_SESSION_HELPER_URL)
-
-_sessions: dict[str, PtySession] = {}
-_session_transport: dict[str, str] = {}
-_session_kind: dict[str, str] = {}  # session_id -> action key, for on_exit bookkeeping
-_active_session_id: str | None = None
-
-# The PTY starts streaming the instant the session is created (before the
-# browser's terminal WebSocket has a chance to connect), so we buffer output
-# per session and replay it to any client that connects late. Capped so a
-# long-running train/record session can't grow this unbounded.
-_OUTPUT_BUFFER_CAP = 400_000
-_session_output: dict[str, str] = {}
-_session_exit_code: dict[str, int | None] = {}
-_session_line_buf: dict[str, str] = {}
-_session_on_line: dict[str, Any] = {}
-_session_on_exit_extra: dict[str, Any] = {}
-
-
-def _start_local_session(action: str, cmd: str, on_line=None, on_exit_extra=None, filter_output=None) -> str:
-    global _active_session_id
-    session_id = uuid.uuid4().hex[:12]
-    _session_output[session_id] = ""
-    _session_exit_code[session_id] = None
-    _session_line_buf[session_id] = ""
-    _session_on_line[session_id] = on_line
-    _session_on_exit_extra[session_id] = on_exit_extra
-
-    def on_output(data: bytes) -> None:
-        text = data.decode("utf-8", errors="replace")
-        if filter_output:
-            text = filter_output(text)
-        if not text:
+    async def _send_to_all_connections(self, data: dict[str, Any]):
+        """Send data to all active WebSocket connections"""
+        with self._connections_lock:
+            connections = list(self.active_connections)
+        if not connections:
             return
-        buf = _session_output[session_id] + text
-        if len(buf) > _OUTPUT_BUFFER_CAP:
-            buf = buf[-_OUTPUT_BUFFER_CAP:]
-        _session_output[session_id] = buf
-        if _main_loop is None:
-            return
-        asyncio.run_coroutine_threadsafe(_send_term_output(session_id, text), _main_loop)
 
-    def on_line_wrapped(line: str) -> None:
-        lower = line.lower()
-        if any(k in lower for k in ("error", "failed", "no status packet", "traceback", "exception")):
-            state.error_tip(session_id, detect_error_suggestion(line))
-        if on_line:
-            on_line(line)
-
-    def on_exit(code: int) -> None:
-        global _active_session_id
-        if _active_session_id == session_id:
-            _active_session_id = None
-        _session_exit_code[session_id] = code
-        stopped = _sessions[session_id].stopped
-
-        # Level-progression callback (e.g. "calibrate finished successfully" ->
-        # complete_level) fires FIRST and unconditionally (aside from the deliberate
-        # `stopped` check below) -- this must never be skipped just because something
-        # else afterward (the shell auto-continuation) had a problem. A manual Stop is
-        # a deliberate interruption, not a real completion, so it's excluded here even
-        # though we now always notify the frontend either way.
-        if on_exit_extra and not stopped:
-            on_exit_extra(code)
-
-        # Once the specific command finishes -- whether it ran to completion or was
-        # manually Stopped -- the terminal would otherwise go inert: typing into it
-        # does nothing, since PtySession.write() is a no-op once the process has
-        # exited. Auto-continue into a plain interactive shell in the same terminal so
-        # it stays usable for pasting any follow-up command directly, exactly like a
-        # normal terminal. Guarded so a shell's own exit (e.g. typing "exit") doesn't
-        # chain into another shell forever. Wrapped defensively: this is a nice-to-have
-        # on top of the command that already ran, and must never be allowed to prevent
-        # the session_exit notification itself from reaching the frontend (previously,
-        # an exception here -- unverified on Windows -- would have silently swallowed
-        # everything below it, including the notification that makes "Done" ever show
-        # up at all).
-        next_session_id = None
-        if action != "shell":
+        disconnected = []
+        for connection in connections:
             try:
-                next_session_id = _start_local_session("shell", commands.shell_cmd())
-            except Exception as exc:
-                print(f"Auto-continuation shell failed to start (non-fatal): {exc}")
-        _broadcast(
-            {"type": "session_exit", "session_id": session_id, "action": action, "code": code, "next_session_id": next_session_id}
+                await connection.send_json(data)
+            except Exception as e:
+                logger.error(f"Error sending data to WebSocket: {e}")
+                disconnected.append(connection)
+
+        for connection in disconnected:
+            self.disconnect(connection)
+
+    def broadcast_joint_data_sync(self, data: dict[str, Any]):
+        """Thread-safe method to queue data for broadcasting"""
+        if self.is_running and self.active_connections:
+            if isinstance(data, dict) and data.get("type") == "joint_update":
+                # Replace any unsent frame instead of queueing: only the most
+                # recent robot pose is worth sending.
+                self._latest_joint_frame = data
+                return
+            try:
+                self.broadcast_queue.put_nowait(data)
+            except queue.Full:
+                logger.warning("Broadcast queue is full, dropping data")
+
+    def notify_jobs_changed(self) -> None:
+        """Push a 'jobs_changed' event to all WS clients so they refetch.
+
+        Called from JobRegistry on submit / watchdog finalisation / delete.
+        Skipped silently if no clients are connected — the frontend does an
+        initial fetch on mount, so a missed broadcast is self-healing.
+        """
+        if self.is_running and self.active_connections:
+            with contextlib.suppress(queue.Full):
+                self.broadcast_queue.put_nowait({"type": "jobs_changed", "timestamp": time.time()})
+
+    def notify_job_progress(self, snapshots: list[dict]) -> None:
+        """Push a 'job_progress' event with per-running-job snapshots.
+
+        Fired from the JobRegistry watchdog (~1Hz) while jobs are running so
+        the dashboard's progress bar updates live without refetching /jobs
+        (let alone /jobs/hub, which hits the HF API on every call).
+        """
+        if self.is_running and self.active_connections:
+            with contextlib.suppress(queue.Full):
+                self.broadcast_queue.put_nowait(
+                    {"type": "job_progress", "jobs": snapshots, "timestamp": time.time()}
+                )
+
+
+manager = ConnectionManager()
+job_registry.set_on_change(manager.notify_jobs_changed)
+job_registry.set_on_progress(manager.notify_job_progress)
+
+
+@app.get("/get-configs")
+def get_configs():
+    # Get all available calibration configs
+    leader_configs = [os.path.basename(f) for f in glob.glob(os.path.join(LEADER_CONFIG_PATH, "*.json"))]
+    follower_configs = [os.path.basename(f) for f in glob.glob(os.path.join(FOLLOWER_CONFIG_PATH, "*.json"))]
+
+    return {"leader_configs": leader_configs, "follower_configs": follower_configs}
+
+
+@app.post("/move-arm")
+def teleoperate_arm(request: TeleoperateRequest):
+    """Start teleoperation of the robot arm"""
+    return handle_start_teleoperation(request, manager)
+
+
+@app.post("/stop-teleoperation")
+def stop_teleoperation():
+    """Stop the current teleoperation session"""
+    return handle_stop_teleoperation()
+
+
+@app.get("/teleoperation-status")
+def teleoperation_status():
+    """Get the current teleoperation status"""
+    return handle_teleoperation_status()
+
+
+@app.post("/start-replay")
+def start_replay(request: ReplayRequest):
+    """Replay a recorded episode on the follower arm"""
+    return handle_start_replay(request)
+
+
+@app.post("/stop-replay")
+def stop_replay():
+    return handle_stop_replay()
+
+
+@app.get("/replay-status")
+def replay_status():
+    return handle_replay_status()
+
+
+@app.get("/joint-positions")
+def get_joint_positions():
+    """Get current robot joint positions"""
+    return handle_get_joint_positions()
+
+
+@app.post("/start-inference")
+def start_inference(request: InferenceRequest):
+    result = handle_start_inference(request)
+    if not result.get("success"):
+        raise HTTPException(
+            status_code=result.get("status_code", 500),
+            detail=result.get("message", "Failed to start inference"),
         )
+    return result
 
-    session = PtySession(
-        session_id=session_id,
-        cmd=cmd,
-        cwd=commands.REPO_ROOT,
-        on_output=on_output,
-        on_line=on_line_wrapped,
-        on_exit=on_exit,
+
+class HilCommand(BaseModel):
+    command: Literal["pause_resume", "correction", "upload", "stop"]
+
+
+@app.post("/inference/hil")
+def inference_hil_command(body: HilCommand):
+    """Pause the policy, take over with the leader arm, hand back, or stop."""
+    result = handle_hil_command(body.command)
+    if not result.get("success"):
+        raise HTTPException(status_code=409, detail=result.get("message"))
+    return result
+
+
+@app.post("/stop-inference")
+def stop_inference():
+    result = handle_stop_inference()
+    if not result.get("success"):
+        raise HTTPException(
+            status_code=result.get("status_code", 500),
+            detail=result.get("message", "Failed to stop inference"),
+        )
+    return result
+
+
+@app.get("/inference-status")
+def inference_status():
+    return handle_inference_status()
+
+
+@app.get("/health")
+def health_check():
+    """Simple health check endpoint to verify server is running"""
+    return {"status": "ok", "message": "FastAPI server is running"}
+
+
+@app.get("/hf-auth-status")
+def hf_auth_status():
+    """Check whether the local HF CLI is authenticated and return user info."""
+    return handle_hf_auth_status()
+
+
+class HfLoginBody(BaseModel):
+    token: str
+
+
+@app.post("/hf-auth/login")
+def hf_auth_login(body: HfLoginBody):
+    """Persist a pasted HF token (validated against whoami) for this user."""
+    try:
+        return handle_hf_login(body.token)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+
+@app.get("/datasets")
+def datasets_list(scope: str = "all"):
+    """List datasets available to the user — Hub-owned + local cache.
+
+    Each entry carries a `source` field: "local", "hub", or "both". Pass
+    `scope=local` for a local-only listing (a pure filesystem scan, no Hub
+    call) — for lightweight pollers that only need what exists on disk.
+    """
+    if scope == "local":
+        return dataset_browser.list_local_datasets_with_source()
+    return dataset_browser.list_all_datasets()
+
+
+@app.post("/datasets/merge")
+def merge_local_datasets(request: MergeDatasetsRequest):
+    """Merge two or more local datasets into a new local dataset."""
+    try:
+        return dataset_browser.handle_merge_local_datasets(request.source_repo_ids, request.output_name)
+    except (DatasetNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/datasets/episode-task")
+def set_episode_task(request: EpisodeTaskRequest):
+    """Queue a task edit for one episode, or for every episode, of a local dataset."""
+    if _record.recording_active:
+        raise HTTPException(status_code=409, detail="Stop the recording before editing a dataset")
+    try:
+        return dataset_browser.handle_set_episode_task(request.repo_id, request.task, request.episode_index)
+    except (DatasetNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/datasets/episode-task-status")
+def episode_task_status(repo_id: str):
+    """Whether queued task edits of a dataset are still being written, and how they ended."""
+    return dataset_browser.handle_episode_task_status(repo_id)
+
+
+@app.post("/datasets/move-episodes")
+def move_dataset_episodes(request: MoveEpisodesRequest):
+    """Move episodes out of a local dataset into a new or an existing local dataset."""
+    if _record.recording_active:
+        raise HTTPException(status_code=409, detail="Stop the recording before editing a dataset")
+    try:
+        return dataset_browser.handle_move_episodes(
+            request.repo_id, request.episode_indices, request.output_name, request.target_repo_id
+        )
+    except (DatasetNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/dataset-episodes")
+def dataset_episodes(repo_id: str):
+    """List the episodes of a local dataset."""
+    return dataset_browser.handle_list_episodes(repo_id)
+
+
+@app.get("/dataset-episode")
+def dataset_episode(repo_id: str, episode_index: int):
+    """One episode's metadata and per-camera video windows."""
+    return dataset_browser.handle_episode_detail(repo_id, episode_index)
+
+
+@app.get("/dataset-motion")
+def dataset_motion(repo_id: str, episode_index: int):
+    """Per-frame aggregate joint motion (sum of absolute joint deltas)."""
+    return dataset_browser.handle_episode_motion(repo_id, episode_index)
+
+
+@app.get("/dataset-thumbnails")
+def dataset_thumbnails(repo_id: str, episode_index: int, camera: str | None = None, count: int = 12):
+    """Evenly-spaced film-strip thumbnails, decoded in a single pass over the mp4."""
+    return dataset_browser.handle_episode_thumbnails(repo_id, episode_index, camera, count)
+
+
+@app.get("/dataset-frame")
+def dataset_frame(
+    repo_id: str,
+    episode_index: int,
+    camera: str | None = None,
+    frame_index: int = 0,
+    max_width: int | None = None,
+):
+    """A single decoded frame as a PNG."""
+    try:
+        png = dataset_browser.load_episode_frame_png(repo_id, episode_index, camera, frame_index, max_width)
+    except (DatasetNotFoundError, EpisodeNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    # Not cached: moving episodes out of a dataset renumbers the ones left, so the
+    # same (dataset, episode, camera, index) can point at a different frame.
+    return Response(
+        content=png,
+        media_type="image/png",
+        headers={"Cache-Control": "no-cache"},
     )
-    _sessions[session_id] = session
-    _session_transport[session_id] = "local"
-    _session_kind[session_id] = action
-    _active_session_id = session_id
-    session.start()
-    return session_id
 
 
-def _start_remote_session(action: str, cmd: str, on_line=None, on_exit_extra=None) -> str | None:
-    if not _REMOTE_HELPER_ENABLED:
-        return None
+@app.get("/dataset-video")
+def dataset_video(repo_id: str, camera: str, chunk: int = 0, file: int = 0):
+    """One camera's mp4, served whole for in-page playback.
 
-    payload = json.dumps({"action": action, "cmd": cmd, "cwd": commands.REPO_ROOT}).encode("utf-8")
-    req = urllib_request.Request(
-        f"{_SESSION_HELPER_URL}/api/run",
-        data=payload,
-        headers={"Content-Type": "application/json"},
+    Addressed by chunk/file rather than by episode: several episodes share a
+    file, so this URL stays stable as the viewer pages between them and the
+    browser reuses what it already buffered. Callers get the episode's window
+    from /dataset-episode and seek to it. FileResponse answers Range requests,
+    so the browser does its own seeking rather than us transcoding a cut.
+    """
+    try:
+        path = dataset_browser.locate_video_file(repo_id, camera, chunk, file)
+    except (DatasetNotFoundError, EpisodeNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    # content_disposition_type="inline" is load-bearing: the default is
+    # "attachment", which makes the browser download the file rather than play it.
+    # no-cache makes the browser revalidate against the ETag, since moving
+    # episodes rewrites the file behind the same chunk/file URL.
+    return FileResponse(
+        path,
+        media_type="video/mp4",
+        filename=path.name,
+        content_disposition_type="inline",
+        headers={"Cache-Control": "no-cache"},
     )
+
+
+@app.get("/ws-test")
+def websocket_test():
+    """Test endpoint to verify WebSocket support"""
+    return {"websocket_endpoint": "/ws/joint-data", "status": "available"}
+
+
+# ── Pearl Labs community: the local half (zip to share, unpack what you get) ──
+
+
+class CommunityImportRequest(BaseModel):
+    url: str
+    name: str
+
+
+@app.get("/community/dataset-summary")
+def community_dataset_summary(repo_id: str):
     try:
-        with urllib_request.urlopen(req, timeout=10) as response:
-            body = json.loads(response.read().decode("utf-8"))
-            session_id = body.get("session_id")
-    except Exception as exc:  # pragma: no cover - depends on remote helper availability
-        print(f"Remote helper unavailable: {exc}")
-        return None
-
-    if not session_id:
-        return None
-
-    _session_output[session_id] = ""
-    _session_exit_code[session_id] = None
-    _session_line_buf[session_id] = ""
-    _session_on_line[session_id] = on_line
-    _session_on_exit_extra[session_id] = on_exit_extra
-    _session_transport[session_id] = "remote"
-    _session_kind[session_id] = action
-    _active_session_id = session_id
-    return session_id
+        return community.dataset_summary(repo_id)
+    except community.CommunityError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
-def _start_session(action: str, cmd: str, on_line=None, on_exit_extra=None, filter_output=None) -> str:
-    if _REMOTE_HELPER_ENABLED:
-        remote_session_id = _start_remote_session(action, cmd, on_line=on_line, on_exit_extra=on_exit_extra)
-        if remote_session_id is not None:
-            return remote_session_id
-    return _start_local_session(action, cmd, on_line=on_line, on_exit_extra=on_exit_extra, filter_output=filter_output)
-
-
-async def _send_term_output(session_id: str, text: str) -> None:
-    dead = []
-    for ws in list(_term_clients.get(session_id, ())):
-        try:
-            await ws.send_json({"type": "output", "data": text})
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        _term_clients.get(session_id, set()).discard(ws)
-
-
-_term_clients: dict[str, set[WebSocket]] = {}
-
-
-def _dispatch_output(session_id: str, text: str) -> None:
-    if not text:
-        return
-    buf = _session_line_buf.get(session_id, "") + strip_ansi(text.encode("utf-8", errors="replace"))
-    while "\n" in buf:
-        line, buf = buf.split("\n", 1)
-        line = line.strip()
-        if line:
-            on_line = _session_on_line.get(session_id)
-            if on_line:
-                on_line(line)
-    _session_line_buf[session_id] = buf
-
-
-async def _proxy_remote_terminal(websocket: WebSocket, session_id: str) -> None:
-    if websockets is None:
-        await websocket.send_json({"type": "output", "data": "\r\n[remote helper unavailable]\r\n"})
-        await websocket.close()
-        return
-
-    helper_url = _SESSION_HELPER_URL.replace("http://", "ws://").replace("https://", "wss://")
-    helper_ws_url = f"{helper_url}/ws/term/{session_id}"
+@app.get("/community/package")
+def community_package(repo_id: str):
+    """The dataset as one zip, for the browser to upload to the community."""
     try:
-        async with websockets.connect(helper_ws_url) as helper_ws:  # type: ignore[attr-defined]
-            async def forward_helper_to_browser() -> None:
-                async for payload in helper_ws:
-                    msg = json.loads(payload)
-                    if msg.get("type") == "output":
-                        _dispatch_output(session_id, msg.get("data", ""))
-                    elif msg.get("type") == "exit":
-                        _session_exit_code[session_id] = msg.get("code")
-                        on_exit_extra = _session_on_exit_extra.get(session_id)
-                        if on_exit_extra:
-                            on_exit_extra(msg.get("code", 0))
-                    await websocket.send_json(msg)
-
-            async def forward_browser_to_helper() -> None:
-                while True:
-                    msg = await websocket.receive_json()
-                    await helper_ws.send(json.dumps(msg))
-
-            await asyncio.gather(forward_helper_to_browser(), forward_browser_to_helper())
-    except Exception as exc:  # pragma: no cover - depends on remote helper availability
-        await websocket.send_json({"type": "output", "data": f"\r\n[remote helper error: {exc}]\r\n"})
-        await websocket.close()
+        path = community.package_dataset(repo_id)
+    except community.CommunityError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=f"{repo_id.replace('/', '__')}.zip",
+        background=BackgroundTask(path.unlink, missing_ok=True),
+    )
 
 
-@app.websocket("/ws/term/{session_id}")
-async def ws_term(websocket: WebSocket, session_id: str) -> None:
-    if not _origin_allowed(websocket):
-        await websocket.close(code=1008)
-        return
-    await websocket.accept()
-    if session_id not in _sessions and session_id not in _session_output:
-        await websocket.send_json({"type": "output", "data": "\r\n[session not found]\r\n"})
-        await websocket.close()
-        return
-
-    if _session_transport.get(session_id) == "remote":
-        await _proxy_remote_terminal(websocket, session_id)
-        return
-
-    # Register before replaying the buffer so no output that arrives during
-    # the replay itself can be missed.
-    _term_clients.setdefault(session_id, set()).add(websocket)
-    buffered = _session_output.get(session_id, "")
-    if buffered:
-        await websocket.send_json({"type": "output", "data": buffered})
-    if _session_exit_code.get(session_id) is not None:
-        await websocket.send_json({"type": "exit", "code": _session_exit_code[session_id]})
-    session = _sessions[session_id]
+@app.post("/community/import")
+def community_import(body: CommunityImportRequest):
+    """Download a shared dataset and add it to this computer's datasets."""
     try:
+        return community.import_dataset(body.url, body.name)
+    except community.CommunityError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@app.websocket("/ws/control")
+async def control_socket(websocket: WebSocket):
+    """Keyboard, gamepad, on-screen and script input for the browser control methods."""
+    if not origin_allowed(websocket.headers.get("origin"), _EXTRA_ORIGINS):
+        await websocket.close(code=4403)
+        return
+    await serve_control_socket(websocket)
+
+
+@app.post("/remote/start")
+def start_phone_remote():
+    """Let a phone on the same Wi-Fi drive the follower, after scanning the pairing code."""
+    return remote_server.start()
+
+
+@app.post("/remote/stop")
+def stop_phone_remote():
+    return remote_server.stop()
+
+
+@app.get("/remote/status")
+def phone_remote_status():
+    return remote_server.status()
+
+
+@app.websocket("/ws/joint-data")
+async def websocket_endpoint(websocket: WebSocket):
+    logger.info("🔗 New WebSocket connection attempt")
+    try:
+        await manager.connect(websocket)
+        logger.info("✅ WebSocket connection established")
+
         while True:
-            msg = await websocket.receive_json()
-            kind = msg.get("type")
-            if kind == "input":
-                session.write(msg.get("data", "").encode("utf-8", errors="replace"))
-            elif kind == "resize":
-                session.resize(int(msg.get("rows", 30)), int(msg.get("cols", 100)))
-            elif kind == "interrupt":
-                session.interrupt()
-            elif kind == "stop":
-                session.stop()
+            # Keep the connection alive and wait for messages
+            try:
+                data = await asyncio.wait_for(websocket.receive_text(), timeout=1.0)
+                # Handle any incoming messages if needed
+                logger.debug(f"Received WebSocket message: {data}")
+            except TimeoutError:
+                # No message received, continue
+                pass
+            except WebSocketDisconnect:
+                logger.info("🔌 WebSocket client disconnected")
+                break
+
+            # Small delay to prevent excessive CPU usage
+            await asyncio.sleep(0.01)
+
     except WebSocketDisconnect:
-        pass
+        logger.info("🔌 WebSocket disconnected normally")
+    except Exception as e:
+        logger.error(f"❌ WebSocket error: {e}")
     finally:
-        _term_clients.get(session_id, set()).discard(websocket)
+        manager.disconnect(websocket)
+        logger.info("🧹 WebSocket connection cleaned up")
 
 
-# ── REST: quest actions ───────────────────────────────────────────
+@app.post("/start-recording")
+def start_recording(request: RecordingRequest):
+    """Start a dataset recording session"""
+    return handle_start_recording(request)
 
 
-class RunRequest(BaseModel):
-    action: str
-    params: dict[str, Any] = {}
+@app.post("/stop-recording")
+def stop_recording():
+    """Stop the current recording session"""
+    return handle_stop_recording()
 
 
-@app.get("/api/state")
-def get_state() -> dict:
-    return state.snapshot()
+@app.get("/recording-status")
+def recording_status():
+    """Get the current recording status"""
+    return handle_recording_status()
 
 
-@app.get("/api/install/steps")
-def get_install_steps() -> dict:
-    steps = commands.install_steps()
-    return {"steps": [{"key": s["key"], "label": s["label"], "already_installed": s["already_installed"]} for s in steps]}
+@app.get("/camera-feed/{cam_key}")
+def camera_feed(cam_key: str):
+    """Live MJPEG preview of one configured camera during an active recording.
+
+    Browsers render `multipart/x-mixed-replace` directly in an <img>, so the
+    frontend just points an <img> at this URL. Only valid while a session is
+    active; the generator ends itself when recording stops.
+    """
+    if not _record.recording_active:
+        raise HTTPException(status_code=409, detail="No active recording session")
+    return StreamingResponse(
+        _record.camera_feed_frames(cam_key),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
 
 
-@app.get("/api/quest")
-def get_quest() -> dict:
+@app.post("/recording-exit-early")
+def recording_exit_early():
+    """Skip to next episode (replaces right arrow key)"""
+    return handle_exit_early()
+
+
+@app.post("/recording-rerecord-episode")
+def recording_rerecord_episode():
+    """Re-record current episode (replaces left arrow key)"""
+    return handle_rerecord_episode()
+
+
+@app.post("/upload-dataset")
+def upload_dataset(request: UploadRequest):
+    """Upload dataset to HuggingFace Hub"""
+    return handle_upload_dataset(request)
+
+
+@app.post("/dataset-info")
+def get_dataset_info(request: DatasetInfoRequest):
+    """Get information about a saved dataset"""
+    return handle_get_dataset_info(request)
+
+
+@app.post("/delete-dataset")
+def delete_dataset(request: DatasetInfoRequest):
+    """Remove a recorded dataset directory from local disk."""
+    return handle_delete_dataset(request)
+
+
+# ============================================================================
+# JOB ENDPOINTS
+# ============================================================================
+
+
+@app.post("/jobs/training", status_code=201)
+async def create_training_job(req: Request):
+    raw = await req.json()
+    body = StartTrainingBody.from_legacy(raw)
+    try:
+        record = job_registry.start(body.config, body.target)
+    except JobAlreadyRunningError as exc:
+        raise HTTPException(status_code=409, detail=f"Job already running: {exc}") from exc
+    except ValueError as exc:
+        # e.g. "flavor is required when runner is hf_cloud"
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return record
+
+
+class ImportModelRequest(BaseModel):
+    source: str
+    name: str | None = None
+
+
+@app.post("/jobs/import", status_code=201)
+def import_model(body: ImportModelRequest):
+    """Register an external model (local dir or HF repo) as a pseudo-job."""
+    try:
+        return job_registry.register_imported(body.source, body.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/jobs")
+def list_jobs(limit: int = 10):
+    return {"jobs": job_registry.list(limit=limit)}
+
+
+@app.get("/jobs/hub")
+def list_hub_jobs():
+    """List the user's HF Cloud compute Jobs and their uploaded LeRobot model
+    repos on huggingface.co.
+
+    Returns 200 with empty lists when no token is configured so the frontend
+    can render an unauthenticated empty state without surfacing an error.
+
+    Declared before `/jobs/{job_id}` so FastAPI's first-match routing doesn't
+    treat "hub" as a job id.
+    """
+    info = cached_whoami()
+    if info is None:
+        return {"authenticated": False, "jobs": [], "models": []}
+    api = shared_hf_api()
+
+    authors: list[str] = []
+    if info.get("name"):
+        authors.append(info["name"])
+    for o in info.get("orgs", []) or []:
+        if isinstance(o, dict) and o.get("name"):
+            authors.append(o["name"])
+
+    try:
+        jobs = api.list_jobs()
+    except Exception as exc:
+        logger.warning("list_jobs failed: %s", exc)
+        jobs = []
+
+    seen_models: set[str] = set()
+    models: list[dict] = []
+    for author in authors:
+        try:
+            for m in api.list_models(author=author, filter="LeRobot", limit=200):
+                if m.id in seen_models:
+                    continue
+                seen_models.add(m.id)
+                models.append(
+                    {
+                        "repo_id": m.id,
+                        "last_modified": m.last_modified.isoformat() if m.last_modified else None,
+                        "private": bool(getattr(m, "private", False)),
+                    }
+                )
+        except Exception as exc:
+            logger.warning("list_models(%s) failed: %s", author, exc)
+    models.sort(key=lambda m: m["last_modified"] or "", reverse=True)
+
     return {
-        "levels": LEVELS,
-        "level_titles": LEVEL_TITLES,
-        "steps": [dataclasses.asdict(s) for s in state.quest_steps],
+        "authenticated": True,
+        "jobs": [
+            {
+                "id": ji.id,
+                "created_at": ji.created_at.isoformat() if ji.created_at else None,
+                "docker_image": ji.docker_image,
+                "space_id": ji.space_id,
+                "flavor": ji.flavor,
+                "status": ({"stage": ji.status.stage, "message": ji.status.message} if ji.status else None),
+                "owner": ji.owner.name if ji.owner else None,
+                "url": ji.url,
+            }
+            for ji in jobs
+        ],
+        "models": models,
     }
 
 
-@app.post("/api/run")
-def run_action(req: RunRequest) -> dict:
-    if _active_session_id is not None and _sessions[_active_session_id].is_alive():
-        # An idle auto-continuation shell (see _start_local_session's on_exit) isn't a
-        # real "something is busy" state -- it's just sitting at a prompt. Without this,
-        # every action after the very first one would be permanently blocked, since
-        # there's always an idle shell "running" once anything has ever completed.
-        if _session_kind.get(_active_session_id) == "shell":
-            _sessions[_active_session_id].stop()
-        else:
-            return {"error": "A command is already running. Stop it first, or wait for it to finish."}
-
-    action = req.action
-    p = req.params
-
-    if action == "install_run":
-        return {"session_id": _start_install_session()}
-
-    if action == "hf_login":
-        return {"session_id": _start_session("hf_login", commands.hf_login_cmd())}
-
-    if action == "find_port":
-        return {"session_id": _start_session("find_port", commands.find_port_cmd(), on_line=_on_find_port_line(p.get("arm", "follower")))}
-
-    if action == "find_cameras":
-        return {"session_id": _start_session("find_cameras", commands.find_cameras_cmd())}
-
-    if action == "setup_motors":
-        arm = p["arm"]
-        port = state.found_ports.get(arm, "")
-        if not port:
-            return {"error": f"No port stored for {arm}. Run Find Ports first."}
-        state.reset_motor_checklist()
-        cmd = commands.setup_motors_cmd(arm, port)
-        return {
-            "session_id": _start_session(
-                "setup_motors",
-                cmd,
-                on_line=state.on_setup_motor_line,
-                on_exit_extra=lambda code: state.complete_level("set_motor_ids", arm=arm) if code == 0 else None,
-            )
-        }
-
-    if action == "calibrate":
-        arm = p["arm"]
-        port = state.found_ports.get(arm, "") or (commands.DEFAULT_FOLLOWER_PORT if arm == "follower" else commands.DEFAULT_LEADER_PORT)
-        cmd = commands.calibrate_cmd(arm, port)
-        return {
-            "session_id": _start_session(
-                "calibrate", cmd, on_exit_extra=lambda code: state.complete_level("calibrate", arm=arm) if code == 0 else None
-            )
-        }
-
-    if action == "teleoperate":
-        cmd = commands.teleoperate_cmd(
-            state.found_ports.get("follower", commands.DEFAULT_FOLLOWER_PORT),
-            state.found_ports.get("leader", commands.DEFAULT_LEADER_PORT),
-            p.get("cameras", []),
-        )
-        return {
-            "session_id": _start_session(
-                "teleoperate", cmd, on_exit_extra=lambda code: state.complete_level("teleoperate") if code == 0 else None
-            )
-        }
-
-    if action == "record":
-        repo_id = p["repo_id"]
-        cmd = commands.record_cmd(
-            state.found_ports.get("follower", commands.DEFAULT_FOLLOWER_PORT),
-            state.found_ports.get("leader", commands.DEFAULT_LEADER_PORT),
-            p.get("cameras", []),
-            repo_id,
-            p.get("task", ""),
-            int(p.get("num_episodes", 50)),
-            int(p.get("episode_time_s", 30)),
-            int(p.get("reset_time_s", 10)),
-        )
-
-        def _done(code: int) -> None:
-            if code == 0:
-                state.set_last_dataset(repo_id)
-                state.complete_level("record")
-
-        return {"session_id": _start_session("record", cmd, on_exit_extra=_done)}
-
-    if action == "replay":
-        cmd = commands.replay_cmd(
-            state.found_ports.get("follower", commands.DEFAULT_FOLLOWER_PORT), p["repo_id"], int(p.get("episode", 0))
-        )
-        return {"session_id": _start_session("replay", cmd)}
-
-    if action == "train":
-        policy_repo_id = p.get("policy_repo_id") or None
-        cmd = commands.train_cmd(
-            repo_id=p["repo_id"],
-            policy_type=p.get("policy_type", "act"),
-            device=p.get("device", "cuda"),
-            batch_size=int(p.get("batch_size", 8)),
-            steps=int(p["steps"]) if p.get("steps") else None,
-            wandb_enable=bool(p.get("wandb_enable", False)),
-            policy_repo_id=policy_repo_id,
-        )
-
-        def _done(code: int) -> None:
-            if code == 0 and policy_repo_id:
-                state.set_last_policy(policy_repo_id)
-                state.complete_level("train")
-            elif code == 0:
-                state.complete_level("train")
-
-        return {"session_id": _start_session("train", cmd, on_exit_extra=_done)}
-
-    if action == "eval_record":
-        cmd = commands.eval_record_cmd(
-            state.found_ports.get("follower", commands.DEFAULT_FOLLOWER_PORT),
-            p.get("cameras", []),
-            p["repo_id"],
-            p.get("task", ""),
-            p["policy_path"],
-            int(p.get("num_episodes", 10)),
-        )
-        return {
-            "session_id": _start_session(
-                "eval_record", cmd, on_exit_extra=lambda code: state.complete_level("evaluate") if code == 0 else None
-            )
-        }
-
-    if action == "eval_sim":
-        cmd = commands.eval_sim_cmd(
-            p["policy_path"],
-            p["env_type"],
-            int(p.get("n_episodes", 50)),
-            int(p.get("batch_size", 10)),
-            p.get("device", "cuda"),
-        )
-        return {
-            "session_id": _start_session(
-                "eval_sim", cmd, on_exit_extra=lambda code: state.complete_level("evaluate") if code == 0 else None
-            )
-        }
-
-    if action == "custom":
-        cmd = p.get("cmd", "")
-        if not cmd.strip():
-            return {"error": "Empty command."}
-        return {"session_id": _start_session("custom", cmd)}
-
-    return {"error": f"Unknown action: {action}"}
-
-
-@app.post("/api/session/{session_id}/stop")
-def stop_session(session_id: str) -> dict:
-    session = _sessions.get(session_id)
-    if not session:
-        return {"error": "No such session."}
-    session.stop()
-    return {"ok": True}
-
-
-@app.post("/api/session/{session_id}/interrupt")
-def interrupt_session(session_id: str) -> dict:
-    session = _sessions.get(session_id)
-    if not session:
-        return {"error": "No such session."}
-    session.interrupt()
-    return {"ok": True}
-
-
-@app.get("/api/hf_user")
-def get_hf_user() -> dict:
+@app.get("/jobs/{job_id}")
+def get_job(job_id: str):
     try:
-        out = subprocess.run(
-            ["hf", "auth", "whoami"],
+        return job_registry.get(job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found") from exc
+
+
+@app.get("/jobs/{job_id}/logs")
+def get_job_logs(job_id: str):
+    try:
+        logs = job_registry.drain_logs(job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found") from exc
+    return {"logs": logs}
+
+
+@app.get("/jobs/{job_id}/log-file")
+def get_job_log_file(job_id: str):
+    """Return the entire on-disk log file for a job. Drains the live queue too
+    so the next /logs poll returns only lines that arrived after this call."""
+    try:
+        logs = job_registry.read_persisted_logs(job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found") from exc
+    # Best-effort drain so the frontend doesn't double-display.
+    with contextlib.suppress(JobNotFoundError):
+        job_registry.drain_logs(job_id)
+    return {"logs": logs}
+
+
+@app.get("/jobs/{job_id}/metrics-history")
+def get_job_metrics_history(job_id: str):
+    """Return the per-step loss/lr/grad-norm series reconstructed from the
+    job's log.jsonl. Used to seed the monitoring charts so curves persist
+    across page reloads, navigation, and lelab restarts."""
+    try:
+        points = job_registry.read_metrics_history(job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found") from exc
+    return {"points": points}
+
+
+@app.get("/jobs/{job_id}/checkpoints")
+def get_job_checkpoints(job_id: str):
+    """List the checkpoints saved for this job, ascending by step."""
+    try:
+        return {"checkpoints": job_registry.list_checkpoints(job_id)}
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found") from exc
+
+
+@app.get("/jobs/{job_id}/checkpoints/{step}/policy-config")
+def get_checkpoint_policy_config(job_id: str, step: int):
+    """Return the UX-relevant slice of a checkpoint's pretrained_model config:
+    policy_type, image_features (per-camera height/width), and requires_task."""
+    try:
+        return job_registry.get_policy_config_summary(job_id, step)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/jobs/{job_id}/stop")
+def stop_job(job_id: str):
+    try:
+        return job_registry.stop(job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found") from exc
+    except JobNotRunningError as exc:
+        raise HTTPException(status_code=409, detail=f"Job {job_id!r} is not running") from exc
+
+
+@app.delete("/jobs/{job_id}", status_code=204)
+def delete_job(job_id: str):
+    try:
+        job_registry.delete(job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found") from exc
+    except JobNotRunningError as exc:
+        raise HTTPException(status_code=409, detail=f"Job {job_id!r} is running; stop it first") from exc
+
+
+@app.get("/jobs/runners/hardware")
+def get_runners_hardware():
+    """Return HF Jobs flavor catalog + auth state for the TargetCard.
+
+    Both the flavors list and the whoami result are cached in-process to
+    keep this endpoint cheap (it can be re-fetched whenever auth state
+    changes). The whoami cache is invalidated on login.
+    """
+    from .train import cloud_training_supported
+
+    if not cloud_training_supported():
+        return {"authenticated": False, "username": None, "flavors": [], "cloud_supported": False}
+    info = cached_whoami()
+    if info is None or not info.get("name"):
+        return {"authenticated": False, "username": None, "flavors": []}
+    username: str = info["name"]
+    api = shared_hf_api()
+
+    now = time.time()
+    if _flavors_cache["data"] is None or now - _flavors_cache["fetched_at"] > _FLAVOR_CACHE_TTL_SECONDS:
+        try:
+            hw_list = api.list_jobs_hardware()
+        except Exception as exc:
+            logger.warning("list_jobs_hardware failed: %s", exc)
+            return {"authenticated": True, "username": username, "flavors": []}
+        _flavors_cache["data"] = [
+            {
+                "name": h.name,
+                "pretty_name": h.pretty_name,
+                "cpu": h.cpu,
+                "ram": h.ram,
+                "accelerator": h.accelerator,
+                "unit_cost_usd": h.unit_cost_usd,
+                "unit_label": h.unit_label,
+            }
+            for h in hw_list
+        ]
+        _flavors_cache["fetched_at"] = now
+
+    return {
+        "authenticated": True,
+        "username": username,
+        "flavors": _flavors_cache["data"],
+    }
+
+
+# ============================================================================
+# SYSTEM ENDPOINTS
+# ============================================================================
+
+
+@app.get("/system/cuda-status")
+def get_cuda_status():
+    """Report whether an NVIDIA GPU is present but PyTorch is CPU-only (issue #30)."""
+    return handle_get_cuda_status()
+
+
+@app.get("/system/training-extra")
+def get_training_extra():
+    """Return whether the LeRobot training extra (accelerate) is importable."""
+    return handle_get_training_extra()
+
+
+@app.post("/system/training-extra/install")
+def install_training_extra():
+    """Spawn `pip install accelerate` as a background subprocess. No-op if already running."""
+    return handle_install_training_extra()
+
+
+@app.get("/system/training-extra/install-status")
+def install_training_extra_status():
+    """Return current install state plus any pending log lines (drained on read)."""
+    return handle_install_training_extra_status()
+
+
+@app.get("/system/policy-extra/{policy_type}")
+def get_policy_extra(policy_type: str):
+    """Whether the optional LeRobot extra a policy needs (e.g. transformers for
+    smolvla/pi0, diffusers for diffusion) is importable. Core policies report available."""
+    return handle_get_policy_extra(policy_type)
+
+
+@app.post("/system/policy-extra/{policy_type}/install")
+def install_policy_extra(policy_type: str):
+    """Spawn `pip install lerobot[<extra>]` for the policy's extra in the background."""
+    return handle_install_policy_extra(policy_type)
+
+
+@app.get("/system/policy-extra/{policy_type}/install-status")
+def install_policy_extra_status(policy_type: str):
+    """Return the policy extra's install state plus any pending log lines (drained on read)."""
+    return handle_install_policy_extra_status(policy_type)
+
+
+@app.get("/system/update-check")
+def update_check():
+    """Report whether a newer LeLab commit exists on GitHub (cached, silent on failure)."""
+    return handle_update_check()
+
+
+@app.post("/system/update")
+def run_update():
+    """Run the pip upgrade in-process; the user must restart lelab afterwards."""
+    return handle_run_update()
+
+
+# Datasets with files on disk are browsed locally (see the /dataset-* routes above).
+# Hub-only datasets have nothing here to decode, so the frontend still hands those
+# off to the lerobot/visualize_dataset Space.
+
+
+# ============================================================================
+# Calibration endpoints
+# Motor ID setup (lerobot-setup-motors, one motor per step)
+@app.post("/start-motor-setup")
+def start_motor_setup(request: MotorSetupRequest):
+    """Open the arm's port and point the UI at the first motor to program."""
+    return motor_setup_manager.start(request)
+
+
+@app.post("/motor-setup/scan")
+def motor_setup_scan(request: MotorSetupRequest):
+    """Read which motor IDs already answer on the cable (read-only)."""
+    return motor_setup_manager.scan(request)
+
+
+@app.post("/motor-setup/next")
+def motor_setup_next():
+    """Program the motor that is plugged in now (retries the same motor after an error)."""
+    return motor_setup_manager.configure_current()
+
+
+@app.get("/motor-setup-status")
+def motor_setup_status():
+    return motor_setup_manager.get_status()
+
+
+@app.post("/stop-motor-setup")
+def stop_motor_setup():
+    return motor_setup_manager.stop()
+
+
+@app.post("/start-calibration")
+def start_calibration(request: CalibrationRequest):
+    """Start calibration process"""
+    return calibration_manager.start_calibration(request)
+
+
+@app.post("/stop-calibration")
+def stop_calibration():
+    """Stop calibration process"""
+    return calibration_manager.stop_calibration_process()
+
+
+@app.get("/calibration-status")
+def calibration_status():
+    """Get current calibration status"""
+    from dataclasses import asdict
+
+    status = calibration_manager.get_status()
+    return asdict(status)
+
+
+@app.post("/complete-calibration-step")
+def complete_calibration_step():
+    """Complete the current calibration step"""
+    return calibration_manager.complete_step()
+
+
+@app.get("/calibration-configs/{device_type}")
+def get_calibration_configs(device_type: str):
+    """Get all calibration config files for a specific device type"""
+    try:
+        if device_type == "robot":
+            config_path = FOLLOWER_CONFIG_PATH
+        elif device_type == "teleop":
+            config_path = LEADER_CONFIG_PATH
+        else:
+            return {"success": False, "message": "Invalid device type"}
+
+        # Get all JSON files in the config directory
+        configs = []
+        if os.path.exists(config_path):
+            for file in os.listdir(config_path):
+                if file.endswith(".json"):
+                    config_name = os.path.splitext(file)[0]
+                    file_path = os.path.join(config_path, file)
+                    file_size = os.path.getsize(file_path)
+                    modified_time = os.path.getmtime(file_path)
+
+                    configs.append(
+                        {
+                            "name": config_name,
+                            "filename": file,
+                            "size": file_size,
+                            "modified": modified_time,
+                        }
+                    )
+
+        return {"success": True, "configs": configs, "device_type": device_type}
+
+    except Exception as e:
+        logger.error(f"Error getting calibration configs: {e}")
+        return {"success": False, "message": str(e)}
+
+
+@app.delete("/calibration-configs/{device_type}/{config_name}")
+def delete_calibration_config(device_type: str, config_name: str):
+    """Delete a calibration config file"""
+    try:
+        if device_type == "robot":
+            config_path = FOLLOWER_CONFIG_PATH
+        elif device_type == "teleop":
+            config_path = LEADER_CONFIG_PATH
+        else:
+            return {"success": False, "message": "Invalid device type"}
+
+        # config_name is interpolated into a filename, so reject path-traversal
+        # characters (/, \, ..) before touching the filesystem. Defense-in-depth:
+        # FastAPI path params already block a literal "/", but not "\" or "..".
+        # Reuses the same guard already applied to robot-record deletes.
+        if not is_valid_robot_name(config_name):
+            return {"success": False, "message": "Invalid configuration name"}
+
+        # Construct the file path
+        filename = f"{config_name}.json"
+        file_path = os.path.join(config_path, filename)
+
+        # Check if file exists
+        if not os.path.exists(file_path):
+            return {"success": False, "message": "Configuration file not found"}
+
+        # Delete the file
+        os.remove(file_path)
+        logger.info(f"Deleted calibration config: {file_path}")
+
+        return {
+            "success": True,
+            "message": f"Configuration '{config_name}' deleted successfully",
+        }
+
+    except Exception as e:
+        logger.error(f"Error deleting calibration config: {e}")
+        return {"success": False, "message": str(e)}
+
+
+# ============================================================================
+# PORT DETECTION ENDPOINTS
+# ============================================================================
+
+
+@app.get("/available-ports")
+def get_available_ports():
+    """Get all available serial ports"""
+    try:
+        ports = find_available_ports()
+        return {"status": "success", "ports": ports}
+    except Exception as e:
+        logger.error(f"Error getting available ports: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+# Runs in a fresh Python — see _avfoundation_cameras_in_cv2_order for why.
+# Mirrors OpenCV's macOS enumeration: video + muxed devices sorted by
+# uniqueID (cap_avfoundation_mac.mm), so the returned index matches what
+# cv2.VideoCapture will open.
+_AVF_ENUM_SCRIPT = """
+import json, objc
+from Foundation import NSBundle
+bundle = NSBundle.bundleWithPath_("/System/Library/Frameworks/AVFoundation.framework")
+bundle.load()
+types = []
+for name in (
+    "AVCaptureDeviceTypeBuiltInWideAngleCamera",
+    "AVCaptureDeviceTypeExternalUnknown",   # macOS < 14
+    "AVCaptureDeviceTypeExternal",          # macOS >= 14
+    "AVCaptureDeviceTypeContinuityCamera",  # macOS >= 14
+    "AVCaptureDeviceTypeDeskViewCamera",    # macOS >= 13
+):
+    loaded = {}
+    try:
+        objc.loadBundleVariables(bundle, loaded, [(name, b"@")])
+    except objc.error:
+        continue
+    if loaded.get(name) is not None:
+        types.append(loaded[name])
+cls = objc.lookUpClass("AVCaptureDeviceDiscoverySession")
+devs = []
+for mt in ("vide", "muxx"):
+    devs.extend(cls.discoverySessionWithDeviceTypes_mediaType_position_(types, mt, 0).devices() or [])
+devs.sort(key=lambda d: d.uniqueID())
+print(json.dumps([
+    {"index": i, "name": str(d.localizedName()), "unique_id": str(d.uniqueID())}
+    for i, d in enumerate(devs)
+]))
+"""
+
+
+def _avfoundation_cameras_in_cv2_order() -> list[dict[str, Any]]:
+    """Enumerate macOS cameras in a fresh Python subprocess.
+
+    AVFoundation's in-process device cache doesn't refresh on USB
+    hotplug. Both the deprecated ``+devicesWithMediaType:`` and a
+    long-lived ``AVCaptureDeviceDiscoverySession`` go stale, because
+    device-connection notifications are delivered via
+    ``NSNotificationCenter`` on a thread that needs an active
+    ``NSRunLoop`` — uvicorn workers don't run one. A fresh subprocess
+    re-initializes AVFoundation, which reads IOKit's live device state
+    at startup.
+    """
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", _AVF_ENUM_SCRIPT],
             capture_output=True,
             text=True,
             timeout=10,
-            env={**os.environ, "NO_COLOR": "1"},
+            check=True,
         )
-        m = re.search(r"^([\w.\-]+)", out.stdout.strip())
-        if out.returncode == 0 and m:
-            state.set_hf_user(m.group(1))
-            return {"user": m.group(1)}
-        return {"user": None, "detail": out.stdout.strip() or out.stderr.strip()}
-    except Exception as e:
-        return {"user": None, "detail": str(e)}
+    except (subprocess.SubprocessError, OSError) as e:
+        logger.warning("AVFoundation enumeration subprocess failed: %s", e)
+        return []
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as e:
+        logger.warning("AVFoundation enumeration returned invalid JSON: %s", e)
+        return []
 
 
-# ── Install level: run all pending checks as one script ──────────
+def _generic_cv2_cameras(backend) -> list[dict[str, Any]]:
+    """Last-resort enumeration: probe cv2 indices with placeholder names."""
+    import cv2
 
-_INSTALL_MARKER_RE = re.compile(r"@@INSTALL:(\w+):(start|skip|exit):?(\d+)?@@")
-# The marker token only (no trailing newline) -- stripped from what the browser's
-# terminal renders so the user sees a readable log line ("Installing X...", "X --
-# already installed") instead of our bookkeeping protocol, while `_INSTALL_MARKER_RE`
-# still finds the token via `.search()` for state parsing since it's on the same line.
-_INSTALL_MARKER_TOKEN_RE = re.compile(r"@@INSTALL:\w+:(?:start|skip|exit:\d+)@@ ?")
-
-
-def _strip_install_markers(text: str) -> str:
-    return _INSTALL_MARKER_TOKEN_RE.sub("", text)
-
-
-def _build_install_script(steps: list[dict]) -> str:
-    if commands.IS_WINDOWS:
-        return _build_install_script_windows(steps)
-    parts = []
-    for step in steps:
-        key = step["key"]
-        label = step["label"]
-        if step["already_installed"]:
-            parts.append(f"echo '@@INSTALL:{key}:skip@@ {label} -- already installed'")
-        else:
-            parts.append(f"echo '@@INSTALL:{key}:start@@ Installing {label}...'")
-            parts.append(f"{step['cmd']}")
-            parts.append(
-                f'code=$?; if [ "$code" = 0 ]; then '
-                f'echo "@@INSTALL:{key}:exit:$code@@ {label} -- done"; else '
-                f'echo "@@INSTALL:{key}:exit:$code@@ {label} -- failed (exit $code)"; fi'
-            )
-    return " ; ".join(parts) if parts else "echo 'Nothing to install -- everything is ready.'"
+    cameras: list[dict[str, Any]] = []
+    for i in range(10):
+        cap = cv2.VideoCapture(i, backend)
+        opened = cap.isOpened()
+        cap.release()
+        if opened:
+            cameras.append({"index": i, "name": f"Camera {i}", "available": True})
+    return cameras
 
 
-def _build_install_script_windows(steps: list[dict]) -> str:
-    """PowerShell equivalent of `_build_install_script`.
+@contextlib.contextmanager
+def _windows_com_initialized():
+    """Initialize COM for the current Windows worker thread when available."""
+    try:
+        import comtypes
+    except ImportError:
+        yield
+        return
 
-    Joined with newlines (this becomes the body of a temp .ps1 file, see
-    pty_session.py) rather than `;` since each step's own cmd may already be a
-    multi-line block (winget install steps use `if (...) { ... }`).
+    try:
+        comtypes.CoInitialize()
+    except OSError as e:
+        logger.warning("Windows COM initialization failed: %s", e)
+        yield
+        return
 
-    Each step's `cmd` (see commands.py) sets `$__stepOk` explicitly at its own real
-    point of success/failure, rather than this reading $LASTEXITCODE afterwards --
-    that variable is only set by *external* processes, not cmdlets (Invoke-WebRequest,
-    Expand-Archive, etc used by the ffmpeg fallback), so a cmdlet-only step left it
-    holding an unrelated *earlier* step's leftover value, silently misreporting
-    success/failure by coincidence rather than by checking anything real.
+    try:
+        yield
+    finally:
+        comtypes.CoUninitialize()
+
+
+def _windows_cameras() -> list[dict[str, Any]]:
+    """Enumerate Windows cameras with their real DirectShow names.
+
+    pygrabber lists DirectShow video devices in the same order cv2's DSHOW
+    backend indexes them (which recording is pinned to), so the returned index
+    matches what ``cv2.VideoCapture(i, CAP_DSHOW)`` opens. The real names let the
+    frontend match each index to the browser's ``MediaDeviceInfo.label`` for the
+    live preview. Falls back to generic names if pygrabber is unavailable.
     """
-    lines = []
-    for step in steps:
-        key = step["key"]
-        label = step["label"]
-        if step["already_installed"]:
-            lines.append(f"Write-Host '@@INSTALL:{key}:skip@@ {label} -- already installed'")
+    with _windows_com_initialized():
+        try:
+            from pygrabber.dshow_graph import FilterGraph
+
+            names = FilterGraph().get_input_devices()
+        except Exception as e:  # ImportError, or a COM/DirectShow failure
+            logger.warning("pygrabber unavailable; using generic camera names: %s", e)
+            import cv2
+
+            return _generic_cv2_cameras(cv2.CAP_DSHOW)
+        return [{"index": i, "name": name, "available": True} for i, name in enumerate(names)]
+
+
+def _v4l2_camera_name(index: int) -> str | None:
+    """Real camera name for /dev/video{index} from sysfs (Linux, no deps)."""
+    try:
+        with open(f"/sys/class/video4linux/video{index}/name", encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def _linux_cameras() -> list[dict[str, Any]]:
+    """Enumerate Linux cameras, naming each from sysfs (no extra deps)."""
+    import cv2
+
+    cameras: list[dict[str, Any]] = []
+    for i in range(10):
+        cap = cv2.VideoCapture(i, cv2.CAP_V4L2)
+        opened = cap.isOpened()
+        cap.release()
+        if not opened:
+            continue
+        cameras.append({"index": i, "name": _v4l2_camera_name(i) or f"Camera {i}", "available": True})
+    return cameras
+
+
+@app.get("/available-cameras")
+def get_available_cameras():
+    """List cameras with the same index ordering cv2 will use to record.
+
+    Each platform enumerates in the order its cv2 backend indexes devices, and
+    pairs each index with the device's real name so the frontend can match it to
+    the browser's ``MediaDeviceInfo.label`` for the live preview:
+      - macOS: AVFoundation ``localizedName`` (via a PyObjC subprocess);
+      - Windows: DirectShow FriendlyName (via pygrabber; recording pinned DSHOW);
+      - Linux: the v4l2 device name from sysfs.
+    Without real names the frontend can't match a camera and shows "No browser
+    match" with an empty device_id (issues #12, #16).
+    """
+    try:
+        import platform
+
+        system = platform.system()
+
+        if system == "Darwin":
+            cameras = _avfoundation_cameras_in_cv2_order()
+            for cam in cameras:
+                cam["available"] = True
+            return {"status": "success", "cameras": cameras}
+        if system == "Windows":
+            return {"status": "success", "cameras": _windows_cameras()}
+        if system == "Linux":
+            return {"status": "success", "cameras": _linux_cameras()}
+
+        import cv2
+
+        return {"status": "success", "cameras": _generic_cv2_cameras(cv2.CAP_ANY)}
+    except ImportError:
+        logger.warning("OpenCV not available for camera detection")
+        return {"status": "success", "cameras": []}
+    except Exception as e:
+        logger.error(f"Error detecting cameras: {e}")
+        return {"status": "error", "message": str(e), "cameras": []}
+
+
+RobotSideLiteral = Literal["leader", "follower"]
+
+
+class PortDetectionBody(BaseModel):
+    robot_type: RobotSideLiteral = "follower"
+
+
+class PortDisconnectBody(BaseModel):
+    ports_before: list[str]
+
+
+class SaveRobotPortBody(BaseModel):
+    robot_type: RobotSideLiteral
+    port: str
+
+
+class SaveRobotConfigBody(BaseModel):
+    robot_type: RobotSideLiteral
+    config_name: str
+
+
+@app.post("/start-port-detection")
+def start_port_detection(body: PortDetectionBody):
+    """Snapshot available ports so the follow-up /detect-port-after-disconnect
+    call can diff them."""
+    result = find_robot_port(body.robot_type)
+    return {"status": "success", "data": result}
+
+
+@app.post("/detect-port-after-disconnect")
+def detect_port_after_disconnect_endpoint(body: PortDisconnectBody):
+    """Block up to 15s waiting for one port from `ports_before` to disappear."""
+    try:
+        detected_port = detect_port_after_disconnect(body.ports_before)
+    except OSError as exc:
+        raise HTTPException(status_code=408, detail=str(exc)) from exc
+    return {"status": "success", "port": detected_port}
+
+
+@app.post("/save-robot-port")
+def save_robot_port_endpoint(body: SaveRobotPortBody):
+    """Save a robot port for future use"""
+    save_robot_port(body.robot_type, body.port)
+    return {"status": "success", "message": f"Port {body.port} saved for {body.robot_type}"}
+
+
+@app.get("/robot-port/{robot_type}")
+def get_robot_port(robot_type: RobotSideLiteral):
+    """Get the saved port for a robot type"""
+    saved_port = get_saved_robot_port(robot_type)
+    default_port = get_default_robot_port(robot_type)
+    return {"status": "success", "saved_port": saved_port, "default_port": default_port}
+
+
+@app.post("/save-robot-config")
+def save_robot_config_endpoint(body: SaveRobotConfigBody):
+    """Save a robot configuration for future use"""
+    if not config.save_robot_config(body.robot_type, body.config_name):
+        raise HTTPException(status_code=500, detail="Failed to save configuration")
+    return {"status": "success", "message": f"Configuration saved for {body.robot_type}"}
+
+
+@app.get("/robot-config/{robot_type}")
+def get_robot_config(robot_type: RobotSideLiteral, available_configs: str = ""):
+    """Get the saved configuration for a robot type"""
+    available_configs_list = [c.strip() for c in available_configs.split(",") if c.strip()]
+    saved_config = config.get_saved_robot_config(robot_type)
+    default_config = config.get_default_robot_config(robot_type, available_configs_list)
+    return {"status": "success", "saved_config": saved_config, "default_config": default_config}
+
+
+# ============================================================================
+# Robot config records (named robots)
+
+
+def _record_with_clean(record: dict) -> dict:
+    """Attach `is_clean` to a record for API responses."""
+    return {**record, "is_clean": is_robot_record_clean(record)}
+
+
+@app.get("/robots")
+def get_robots():
+    """List all saved robot records."""
+    try:
+        records = [_record_with_clean(r) for r in list_robot_records()]
+        return {"status": "success", "robots": records}
+    except Exception as e:
+        logger.error(f"Error listing robots: {e}")
+        return {"status": "error", "message": str(e), "robots": []}
+
+
+@app.get("/robots/{name}")
+def get_robot(name: str):
+    """Get a single robot record by name."""
+    if not is_valid_robot_name(name):
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid robot name"})
+    record = get_robot_record(name)
+    if record is None:
+        return JSONResponse(status_code=404, content={"status": "error", "message": "Robot not found"})
+    return {"status": "success", "robot": _record_with_clean(record)}
+
+
+@app.post("/robots/{name}")
+def upsert_robot(name: str, data: dict, create: bool = False):
+    """
+    Upsert a robot record.
+
+    - `?create=true` is the "Add Robot" path: returns 409 if a record with that
+      name already exists; otherwise creates with empty fields then merges body.
+    - Without `?create=true` is the "patch" path (e.g., calibration write-back):
+      merges body into existing record. If no record exists, no-ops and returns
+      success — see deletion-during-calibration edge case in the spec.
+    """
+    if not is_valid_robot_name(name):
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid robot name"})
+    try:
+        if create:
+            if get_robot_record(name) is not None:
+                return JSONResponse(
+                    status_code=409,
+                    content={"status": "error", "message": "A robot with this name already exists"},
+                )
+            save_robot_record(name, data or {}, allow_create=True)
         else:
-            lines.append(f"Write-Host '@@INSTALL:{key}:start@@ Installing {label}...'")
-            lines.append("$__stepOk = $false")
-            lines.append(step["cmd"])
-            lines.append(
-                f'if ($__stepOk) {{ Write-Host "@@INSTALL:{key}:exit:0@@ {label} -- done" }} '
-                f'else {{ Write-Host "@@INSTALL:{key}:exit:1@@ {label} -- failed" }}'
-            )
-    return "\n".join(lines) if lines else "Write-Host 'Nothing to install -- everything is ready.'"
+            save_robot_record(name, data or {}, allow_create=False)
+        record = get_robot_record(name)
+        if record is None:
+            return {"status": "success", "robot": None}
+        return {"status": "success", "robot": _record_with_clean(record)}
+    except Exception as e:
+        logger.error(f"Error upserting robot {name}: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
-def _start_install_session() -> str:
-    steps = commands.install_steps()
-    for step in steps:
-        state.install_step_status(step["key"], "checking")
-    script = _build_install_script(steps)
+@app.delete("/robots/{name}")
+def delete_robot(name: str):
+    """Delete a robot record."""
+    if not is_valid_robot_name(name):
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid robot name"})
+    if delete_robot_record(name):
+        return {"status": "success"}
+    return JSONResponse(status_code=404, content={"status": "error", "message": "Robot not found"})
 
-    def on_line(line: str) -> None:
-        m = _INSTALL_MARKER_RE.search(line)
-        if not m:
-            return
-        key, kind, code = m.group(1), m.group(2), m.group(3)
-        if kind == "skip":
-            state.install_step_status(key, "already_installed")
-        elif kind == "start":
-            state.install_step_status(key, "installing")
-        elif kind == "exit":
-            state.install_step_status(key, "installed" if code == "0" else "failed")
 
-    def on_exit(_code: int) -> None:
-        fresh = commands.install_steps()
-        if all(s["already_installed"] for s in fresh):
-            state.complete_level("install")
+@app.get("/robots/{name}/camera-reference/{camera}")
+def get_camera_reference(name: str, camera: str):
+    """The saved reference frame for one of a robot's cameras, as a PNG."""
+    try:
+        png = camera_reference.load_reference(name, camera)
+    except camera_reference.InvalidReferenceError as e:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
+    if png is None:
+        return JSONResponse(status_code=404, content={"status": "error", "message": "No reference saved"})
+    # The frame is replaced in place on re-save, so the browser must revalidate.
+    return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-cache"})
 
-    return _start_session(
-        "install_run", script, on_line=on_line, on_exit_extra=on_exit, filter_output=_strip_install_markers
+
+@app.put("/robots/{name}/camera-reference/{camera}")
+async def put_camera_reference(name: str, camera: str, request: Request):
+    """Save the request body (a PNG) as the reference frame for one camera."""
+    try:
+        camera_reference.save_reference(name, camera, await request.body())
+    except camera_reference.InvalidReferenceError as e:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
+    return {"status": "success"}
+
+
+@app.delete("/robots/{name}/camera-reference/{camera}")
+def delete_camera_reference(name: str, camera: str):
+    try:
+        deleted = camera_reference.delete_reference(name, camera)
+    except camera_reference.InvalidReferenceError as e:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
+    if not deleted:
+        return JSONResponse(status_code=404, content={"status": "error", "message": "No reference saved"})
+    return {"status": "success"}
+
+
+@app.on_event("startup")
+def startup_event():
+    """One-time startup diagnostics surfaced in the server terminal."""
+    warn_if_cuda_mismatch()
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Clean up resources when FastAPI shuts down"""
+    logger.info("🔄 FastAPI shutting down, cleaning up...")
+
+    _record.stop_recording_and_wait()
+
+    if manager:
+        manager.stop_broadcast_thread()
+    logger.info("✅ Cleanup completed")
+
+
+def _accepts_html(accept: str) -> bool:
+    """Whether an Accept header explicitly wants text/html (quality > 0).
+
+    Browser navigations list `text/html` with a positive quality value, so
+    they get the SPA shell. A `text/html;q=0` entry is an explicit refusal and
+    must not count — a plain substring check would wrongly treat it as a yes.
+    `*/*` (curl, XHR, API clients) is deliberately not treated as wanting HTML.
+    """
+    for part in accept.split(","):
+        media_type, _, params = part.strip().partition(";")
+        if media_type.strip().lower() != "text/html":
+            continue
+        quality = 1.0
+        for param in params.split(";"):
+            key, _, value = param.partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    quality = float(value)
+                except ValueError:
+                    quality = 0.0
+        return quality > 0
+    return False
+
+
+class SPAStaticFiles(StaticFiles):
+    """StaticFiles that serves index.html for unknown client-side routes.
+
+    The frontend is a single-page app: routes like /recording and /calibration
+    exist only in the browser's router, not as files on disk. A hard reload or
+    deep link to one of those URLs asks the server for a file that isn't there;
+    plain StaticFiles answers 404 ({"detail":"Not Found"}), so the page breaks.
+
+    Here we fall back to index.html on 404 so the SPA boots and its router
+    renders the route. Only requests that accept HTML (i.e. browser navigations)
+    get the fallback — API typos, XHR, and curl still receive a JSON 404.
+    """
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            if exc.status_code == 404 and _accepts_html(Headers(scope=scope).get("accept", "")):
+                return await super().get_response("index.html", scope)
+            raise
+
+
+# Serve the built frontend at /. Must be mounted last so API routes win.
+if FRONTEND_DIST.exists():
+    app.mount("/", SPAStaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
+else:
+    logger.warning(
+        f"Built UI not found at {FRONTEND_DIST}; run `npm run build` in launch-lab-ui/ or use `lerobot-launch-lab --dev`."
     )
-
-
-# ── helpers used by find_port to persist the discovered port ─────
-
-# Linux/macOS: /dev/ttyACM0-style paths. Windows: COM7-style names (confirmed against
-# real lerobot-find-port output there -- "The port of this MotorsBus is 'COM7'"). The
-# original only matched the POSIX form, so Find Ports silently never completed on
-# Windows: the port printed correctly (that's lerobot-find-port's own output, not this
-# app's), but nothing here ever recognized it to mark the level done.
-_PORT_RE = re.compile(r"(/dev/tty[^\s'\"\\,\]]+|COM\d+)")
-
-
-def _on_find_port_line(arm: str):
-    seen_prompt = {"flag": False}
-
-    def _handler(line: str) -> None:
-        lower = line.lower()
-        if not seen_prompt["flag"] and ("press enter" in lower or "remove" in lower):
-            seen_prompt["flag"] = True
-            return
-        if seen_prompt["flag"] and not state.found_ports.get(arm):
-            m = _PORT_RE.search(line)
-            if m:
-                state.set_port(arm, m.group(1))
-                state.complete_level("find_ports", arm=arm)
-
-    return _handler
-
-
-# ── static frontend ───────────────────────────────────────────────
-# Mounted last (and at the root) so it only catches requests that didn't match one of
-# the API/WebSocket routes above -- Starlette tries routes in registration order, and
-# a "/" mount would otherwise shadow everything if declared first. `html=True` serves
-# `index.html` for `/` and unknown sub-paths, matching how Firebase Hosting would serve
-# this same directory when the frontend is deployed separately from this API.
-app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")

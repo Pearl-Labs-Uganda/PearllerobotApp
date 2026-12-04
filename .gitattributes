@@ -19,3 +19,7 @@
 *.json !text !filter !merge !diff
 tests/artifacts/cameras/*.png filter=lfs diff=lfs merge=lfs -text
 *.bag filter=lfs diff=lfs merge=lfs -text
+
+# The SO-101 model the app shows: plain files, so a clone without Git LFS still has the 3D arm
+launch-lab-ui/public/so-101-urdf/meshes/*.stl -filter -diff -merge binary
+src/lerobot/robots/launch_lab/static/so-101-urdf/meshes/*.stl -filter -diff -merge binary

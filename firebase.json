@@ -2,11 +2,19 @@
   "hosting": {
     "public": "src/lerobot/robots/launch_lab/static",
     "ignore": ["firebase.json", "**/.*", "**/__pycache__/**"],
+    "rewrites": [{ "source": "**", "destination": "/index.html" }],
     "headers": [
       {
         "source": "**",
         "headers": [{ "key": "Cache-Control", "value": "no-cache" }]
       }
     ]
+  },
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "storage": {
+    "rules": "storage.rules"
   }
 }

@@ -1,0 +1,116 @@
+rules_version = '2';
+
+// Pearl Labs community: shared datasets and discussions.
+// Everyone can read. Signed-in people can post under their own name; only the
+// author can change or remove what they posted.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function text(v, minLen, maxLen) {
+      return v is string && v.size() >= minLen && v.size() <= maxLen;
+    }
+
+    function byCaller(d) {
+      return d.owner_uid == request.auth.uid
+        && text(d.owner_name, 1, 120)
+        && (d.owner_photo == null || text(d.owner_photo, 1, 2048));
+    }
+
+    function ownsIt() {
+      return signedIn() && resource.data.owner_uid == request.auth.uid;
+    }
+
+    function onlyChanged(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    match /datasets/{id} {
+      allow read: if true;
+
+      allow create: if signedIn()
+        && byCaller(request.resource.data)
+        && request.resource.data.keys().hasOnly([
+          'title', 'description', 'task', 'robot_type', 'fps', 'episodes', 'frames', 'cameras',
+          'size_bytes', 'source', 'file_path', 'download_url', 'hub_repo_id', 'downloads',
+          'created_at', 'owner_uid', 'owner_name', 'owner_photo'])
+        && text(request.resource.data.title, 1, 120)
+        && text(request.resource.data.task, 0, 300)
+        && text(request.resource.data.description, 0, 2000)
+        && text(request.resource.data.robot_type, 1, 64)
+        && (request.resource.data.fps == null || request.resource.data.fps is number)
+        && request.resource.data.episodes is number
+        && request.resource.data.frames is number
+        && request.resource.data.size_bytes is number
+        && request.resource.data.cameras is list && request.resource.data.cameras.size() <= 12
+        && request.resource.data.downloads == 0
+        && request.resource.data.created_at == request.time
+        && (
+          // The zip sits in the author's own folder, named after this listing.
+          (request.resource.data.source == 'storage'
+            && request.resource.data.file_path == 'datasets/' + request.auth.uid + '/' + id + '.zip'
+            && request.resource.data.download_url is string
+            && request.resource.data.download_url.matches(
+              '^https://firebasestorage[.]googleapis[.]com/v0/b/pearllelab[.]firebasestorage[.]app/o/datasets%2F'
+              + request.auth.uid + '%2F' + id + '[.]zip[?].*$')
+            && request.resource.data.hub_repo_id == null)
+          ||
+          (request.resource.data.source == 'hub'
+            && request.resource.data.file_path == null
+            && request.resource.data.download_url == null
+            && text(request.resource.data.hub_repo_id, 3, 200)
+            && request.resource.data.hub_repo_id.matches('^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$'))
+        );
+
+      allow update: if
+        (ownsIt()
+          && onlyChanged(['title', 'task', 'description'])
+          && text(request.resource.data.title, 1, 120)
+          && text(request.resource.data.task, 0, 300)
+          && text(request.resource.data.description, 0, 2000))
+        ||
+        // Anyone can count one download.
+        (onlyChanged(['downloads'])
+          && request.resource.data.downloads == resource.data.downloads + 1);
+
+      allow delete: if ownsIt();
+    }
+
+    match /posts/{postId} {
+      allow read: if true;
+
+      allow create: if signedIn()
+        && byCaller(request.resource.data)
+        && request.resource.data.keys().hasOnly([
+          'title', 'body', 'reply_count', 'created_at', 'owner_uid', 'owner_name', 'owner_photo'])
+        && text(request.resource.data.title, 1, 140)
+        && text(request.resource.data.body, 1, 5000)
+        && request.resource.data.reply_count == 0
+        && request.resource.data.created_at == request.time;
+
+      // The reply counter moves by one, up or down, and never below zero.
+      allow update: if signedIn()
+        && onlyChanged(['reply_count'])
+        && (request.resource.data.reply_count == resource.data.reply_count + 1
+          || (request.resource.data.reply_count == resource.data.reply_count - 1
+            && resource.data.reply_count > 0));
+
+      allow delete: if ownsIt();
+
+      match /replies/{replyId} {
+        allow read: if true;
+
+        allow create: if signedIn()
+          && byCaller(request.resource.data)
+          && request.resource.data.keys().hasOnly(['body', 'created_at', 'owner_uid', 'owner_name', 'owner_photo'])
+          && text(request.resource.data.body, 1, 3000)
+          && request.resource.data.created_at == request.time
+          && exists(/databases/$(database)/documents/posts/$(postId));
+
+        allow delete: if ownsIt();
+      }
+    }
+  }
+}

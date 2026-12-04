@@ -182,3 +182,8 @@ outputs/
 
 # Personal notes with real credentials -- never commit these
 post.txt
+
+# Launch Lab ships these; the generic rules above (lib/, *.stl, *.urdf, *.xml) would hide them
+!launch-lab-ui/src/lib/
+!launch-lab-ui/public/so-101-urdf/**
+!src/lerobot/robots/launch_lab/static/so-101-urdf/**

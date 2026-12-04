@@ -1,0 +1,17 @@
+rules_version = '2';
+
+// Shared dataset zips: anyone can download; people upload only into their own
+// folder, only zips, up to 500 MB, and can remove only their own.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /datasets/{uid}/{file} {
+      allow read: if true;
+      allow create: if request.auth != null
+        && request.auth.uid == uid
+        && file.matches('^[A-Za-z0-9]+[.]zip$')
+        && request.resource.size <= 500 * 1024 * 1024
+        && request.resource.contentType == 'application/zip';
+      allow delete: if request.auth != null && request.auth.uid == uid;
+    }
+  }
+}
