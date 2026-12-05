@@ -75,6 +75,40 @@ function Install-LaunchLabCommand([string]$InstallDir) {
     return $launcher
 }
 
+# Clones the app into $InstallDir, or updates the install already there, from $RepoUrl.
+# Returns $false, after saying why, when git fails.
+function Sync-LaunchLabSource([string]$InstallDir, [string]$RepoUrl) {
+    # The repo's only Git LFS files are test fixtures the app never reads. Skipping them
+    # keeps the download small, and a clone doesn't fail when their storage can't be reached.
+    $lfsBefore = $env:GIT_LFS_SKIP_SMUDGE
+    $env:GIT_LFS_SKIP_SMUDGE = "1"
+    try {
+        if (Test-Path "$InstallDir\.git") {
+            Write-Host "-- Updating existing install at $InstallDir..."
+            # Installs made before the app moved to this repository still point at the old one.
+            git -C $InstallDir remote set-url origin $RepoUrl
+            # `uv sync` may rewrite uv.lock in place; that local copy must not block the update.
+            git -C $InstallDir diff --quiet -- uv.lock
+            if ($LASTEXITCODE -ne 0) { git -C $InstallDir checkout -- uv.lock }
+            git -C $InstallDir pull --ff-only | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "Couldn't update $InstallDir (git's message is above). Nothing was changed."
+                return $false
+            }
+        } else {
+            Write-Host "-- Cloning into $InstallDir..."
+            git clone --depth 1 $RepoUrl $InstallDir | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "Couldn't download Launch Lab (git's message is above). Check your internet connection and run this again."
+                return $false
+            }
+        }
+        return $true
+    } finally {
+        $env:GIT_LFS_SKIP_SMUDGE = $lfsBefore
+    }
+}
+
 function Install-LaunchLab {
     $ErrorActionPreference = "Stop"
 
@@ -90,7 +124,7 @@ function Install-LaunchLab {
         Write-Host "Couldn't enable TLS 1.2 ($_). If downloads below fail with an SSL/TLS error, install PowerShell 7+ (https://aka.ms/powershell) and re-run this from there."
     }
 
-    $repoUrl = "https://github.com/ad-1astra/PearllelabsApp.git"
+    $repoUrl = "https://github.com/Pearl-Labs-Uganda/PearllerobotApp.git"
     $installDir = if ($env:LAUNCH_LAB_INSTALL_DIR) { $env:LAUNCH_LAB_INSTALL_DIR } else { "$HOME\lerobot-launch-lab" }
 
     Write-Host "== LeRobot Launch Lab installer (Windows) =="
@@ -121,24 +155,7 @@ function Install-LaunchLab {
         if (Test-Path $uvBin) { $env:Path = "$uvBin;$env:Path" }
     }
 
-    if (Test-Path "$installDir\.git") {
-        Write-Host "-- Updating existing install at $installDir..."
-        # `uv sync` may rewrite uv.lock in place; that local copy must not block the update.
-        git -C $installDir diff --quiet -- uv.lock
-        if ($LASTEXITCODE -ne 0) { git -C $installDir checkout -- uv.lock }
-        git -C $installDir pull --ff-only
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Couldn't update $installDir (git's message is above). Nothing was changed."
-            return
-        }
-    } else {
-        Write-Host "-- Cloning into $installDir..."
-        git clone --depth 1 $repoUrl $installDir
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Couldn't download Launch Lab (git's message is above). Check your internet connection and run this again."
-            return
-        }
-    }
+    if (-not (Sync-LaunchLabSource $installDir $repoUrl)) { return }
 
     Set-Location $installDir
 

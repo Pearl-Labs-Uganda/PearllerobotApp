@@ -19,7 +19,7 @@
 
 set -euo pipefail
 
-REPO_URL="https://github.com/ad-1astra/PearllelabsApp.git"
+REPO_URL="https://github.com/Pearl-Labs-Uganda/PearllerobotApp.git"
 INSTALL_DIR="${LAUNCH_LAB_INSTALL_DIR:-$HOME/lerobot-launch-lab}"
 BIN_DIR="$HOME/.local/bin"
 COMMAND_NAME="PearllerobotApp"
@@ -88,8 +88,13 @@ if ! command -v uv >/dev/null 2>&1; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
+# The repo's only Git LFS files are test fixtures the app never reads. Skipping them
+# keeps the download small, and a clone doesn't fail when their storage can't be reached.
+export GIT_LFS_SKIP_SMUDGE=1
 if [ -d "$INSTALL_DIR/.git" ]; then
   echo "-- Updating existing install at $INSTALL_DIR..."
+  # Installs made before the app moved to this repository still point at the old one.
+  git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL"
   # `uv sync` may rewrite uv.lock in place; that local copy must not block the update.
   git -C "$INSTALL_DIR" checkout -- uv.lock 2>/dev/null || true
   git -C "$INSTALL_DIR" pull --ff-only
@@ -97,6 +102,7 @@ else
   echo "-- Cloning into $INSTALL_DIR..."
   git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
 fi
+unset GIT_LFS_SKIP_SMUDGE
 
 cd "$INSTALL_DIR"
 
