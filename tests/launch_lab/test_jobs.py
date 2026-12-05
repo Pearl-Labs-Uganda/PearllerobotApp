@@ -159,6 +159,28 @@ def test_list_imported_local_checkpoints_tree(tmp_path) -> None:
     assert Path(out[0].ref).as_posix().endswith("/checkpoints/000010/pretrained_model")
 
 
+def test_list_imported_local_unzipped_download(tmp_path) -> None:
+    # A downloaded checkpoint zip holds one model folder; Windows' "Extract All" puts
+    # that inside another folder of the same name. Either folder imports.
+    from lerobot.robots.launch_lab.jobs import _list_imported_local
+
+    outer = tmp_path / "act_pick-step-2000"
+    inner = outer / "act_pick-step-2000"
+    _make_pretrained(inner)
+    (outer / ".DS_Store").write_text("")  # stray OS files don't count
+    for folder in (outer, inner):
+        out = _list_imported_local(str(folder))
+        assert [(c.step, c.source, c.ref) for c in out] == [(0, "local", str(inner.resolve()))]
+
+
+def test_list_imported_local_ignores_folders_holding_several_things(tmp_path) -> None:
+    from lerobot.robots.launch_lab.jobs import _list_imported_local
+
+    _make_pretrained(tmp_path / "a")
+    _make_pretrained(tmp_path / "b")
+    assert _list_imported_local(str(tmp_path)) == []
+
+
 def test_list_imported_local_empty_when_no_model(tmp_path) -> None:
     from lerobot.robots.launch_lab.jobs import _list_imported_local
 

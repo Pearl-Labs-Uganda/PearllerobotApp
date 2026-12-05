@@ -38,7 +38,7 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 # Import our custom recording functionality
-from . import camera_reference, community, datasets as dataset_browser, record as _record
+from . import camera_reference, community, datasets as dataset_browser, downloads, record as _record
 
 # Import our custom calibration functionality
 from .calibrate import CalibrationRequest, calibration_manager
@@ -440,7 +440,8 @@ def inference_status():
 @app.get("/health")
 def health_check():
     """Simple health check endpoint to verify server is running"""
-    return {"status": "ok", "message": "FastAPI server is running"}
+    # "app" lets main.py recognise a Launch Lab that is already running.
+    return {"status": "ok", "app": "launch-lab", "message": "FastAPI server is running"}
 
 
 @app.get("/hf-auth-status")
@@ -620,6 +621,76 @@ def community_package(repo_id: str):
         path,
         media_type="application/zip",
         filename=f"{repo_id.replace('/', '__')}.zip",
+        background=BackgroundTask(path.unlink, missing_ok=True),
+    )
+
+
+class DatasetDownloadRequest(BaseModel):
+    repo_id: str
+
+
+class CheckpointDownloadRequest(BaseModel):
+    job_id: str
+    step: int
+
+
+def _prepared_download(path: Path, filename: str) -> dict[str, Any]:
+    size = path.stat().st_size
+    token = downloads.prepared.add(path, filename)
+    return {"url": f"/downloads/{token}", "filename": filename, "size": size}
+
+
+@app.post("/downloads/dataset")
+def prepare_dataset_download(body: DatasetDownloadRequest):
+    """Zip a dataset on this computer; returns the one-time link to save it from."""
+    if _record.recording_active:
+        raise HTTPException(status_code=409, detail="Stop the recording before downloading a dataset")
+    try:
+        root = community.dataset_dir(body.repo_id)
+    except community.CommunityError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    name = downloads.safe_name(root.name, "dataset")
+    return _prepared_download(downloads.zip_tree(root, name), f"{name}.zip")
+
+
+@app.post("/downloads/checkpoint")
+def prepare_checkpoint_download(body: CheckpointDownloadRequest):
+    """Zip one checkpoint's pretrained_model folder: unzipped, it runs as a policy path
+    or comes back in through Import model."""
+    try:
+        job = job_registry.get(body.job_id)
+        checkpoints = job_registry.list_checkpoints(body.job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="That model isn't on this computer anymore") from exc
+    checkpoint = next((c for c in checkpoints if c.step == body.step), None)
+    if checkpoint is None:
+        raise HTTPException(status_code=404, detail=f"No checkpoint at step {body.step}")
+    if checkpoint.source != "local":
+        raise HTTPException(
+            status_code=400,
+            detail="This checkpoint is stored on Hugging Face: download it from the model's page there",
+        )
+    folder = Path(checkpoint.ref)
+    if not folder.is_dir():
+        raise HTTPException(
+            status_code=404, detail=f"The files for step {body.step} are gone from this computer"
+        )
+    # Step 0 is an imported single model, which has no step of its own.
+    name = f"{downloads.safe_name(job.name, 'model')}-{'latest' if body.step == 0 else f'step-{body.step}'}"
+    return _prepared_download(downloads.zip_tree(folder, name), f"{name}.zip")
+
+
+@app.get("/downloads/{token}")
+def fetch_download(token: str):
+    """Hand out a prepared zip once, then delete it."""
+    item = downloads.prepared.take(token)
+    if item is None:
+        raise HTTPException(status_code=404, detail="This download has expired. Press Download again.")
+    path, filename = item
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=filename,
         background=BackgroundTask(path.unlink, missing_ok=True),
     )
 
@@ -1584,6 +1655,7 @@ async def shutdown_event():
     logger.info("🔄 FastAPI shutting down, cleaning up...")
 
     _record.stop_recording_and_wait()
+    downloads.prepared.clear()
 
     if manager:
         manager.stop_broadcast_thread()

@@ -112,8 +112,10 @@ const UsageInstructionsModal: React.FC<UsageInstructionsModalProps> = ({
             </span>
           </button>
           <p className="text-gray-400 text-sm text-center">
-            When it finishes, Launch Lab opens in your browser. Already installed?
-            Run the same command again, or open it directly:
+            When it finishes, Launch Lab opens in your browser. After that, open it
+            any time by typing{" "}
+            <code className="text-[#F6AE7A]">PearllerobotApp</code> in{" "}
+            {platform === "windows" ? "PowerShell" : "a terminal"}. Already running?
           </p>
           <Button asChild className="w-full">
             <a href={LOCAL_URL} target="_blank" rel="noopener noreferrer">

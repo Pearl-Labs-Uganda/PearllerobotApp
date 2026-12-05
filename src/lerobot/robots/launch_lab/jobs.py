@@ -559,13 +559,20 @@ def _list_imported_local(path: str) -> list[JobCheckpoint]:
     """Auto-detect the layout of an imported local directory.
 
     A checkpoints/<step>/pretrained_model tree → reuse _list_local_checkpoints.
-    Otherwise, if the dir itself is a pretrained_model (config.json present) →
-    a single step-0 checkpoint. Neither → empty (source moved/unusable)."""
+    Otherwise, if the dir itself is a pretrained_model (config.json present), or only
+    wraps one (an unzipped checkpoint download, which Windows' "Extract All" nests in
+    a folder of the same name) → a single step-0 checkpoint. Neither → empty (source
+    moved/unusable)."""
     tree = _list_local_checkpoints(path)
     if tree:
         return tree
-    if (Path(path) / "config.json").is_file():
-        return [JobCheckpoint(step=0, source="local", ref=str(Path(path).resolve()))]
+    root = Path(path)
+    if (root / "config.json").is_file():
+        return [JobCheckpoint(step=0, source="local", ref=str(root.resolve()))]
+    with contextlib.suppress(OSError):
+        entries = [e for e in root.iterdir() if not e.name.startswith(".")]
+        if len(entries) == 1 and entries[0].is_dir() and (entries[0] / "config.json").is_file():
+            return [JobCheckpoint(step=0, source="local", ref=str(entries[0].resolve()))]
     return []
 
 

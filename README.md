@@ -48,8 +48,16 @@ to answer in a terminal.
    everything it needs — this is normal, just be patient.
 4. When it's done, the app opens automatically in your web browser.
 
-You only need to do this download once. After that, running the same command again
-just opens the app — it won't download everything from scratch a second time.
+You only need to do this download once. After that, open a terminal (PowerShell on
+Windows) and type:
+
+```
+PearllerobotApp
+```
+
+It opens the app straight away, with nothing to download. If the app is already
+running, it just brings it up in your browser again. To update the app later, run the
+command from the web page again (close the app's window first).
 
 ## How to use it
 
@@ -77,13 +85,16 @@ live 3D model of the arm and tells you the next step.
    record episodes. You can end an episode early or re-record it.
 5. **Browse.** Open any dataset to watch its episodes camera by camera, see the joint
    motion trace, replay an episode on the arm, fix task names, merge datasets or
-   upload to the Hugging Face Hub.
+   upload to the Hugging Face Hub. **Download** saves the whole dataset as one `.zip`.
 6. **Train.** Choose a dataset and a policy (ACT, Diffusion, SmolVLA, Pi0 and more) and
    watch the logs and loss curve live. Training runs on this computer.
 7. **Run your model.** In **Models**, press play on a trained checkpoint and let it
    drive the follower arm. Turn on **Let me correct it** to pause the model when it goes
    wrong and show the right move with the leader arm; those corrections are saved as a
-   dataset you can train on.
+   dataset you can train on. The download button next to play saves the chosen
+   checkpoint as a `.zip`. Unzipped, it's the trained model: bring it into another
+   computer's Launch Lab with **Import model**. Models trained in the cloud are saved
+   from their Hugging Face page.
 8. **Community.** The people icon in the top bar opens the Pearl Labs community: shared
    datasets you can add to your own with one press, and discussions. Sign in with Google
    to share or post.

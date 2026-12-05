@@ -12,6 +12,7 @@ import {
   XCircle,
   ExternalLink,
   Play,
+  Download,
 } from "lucide-react";
 import { useApi } from "@/contexts/ApiContext";
 import {
@@ -19,6 +20,8 @@ import {
   listJobCheckpoints,
 } from "@/lib/checkpointsApi";
 import CheckpointDropdown from "@/components/jobs/CheckpointDropdown";
+import { useZipDownload } from "@/hooks/useZipDownload";
+import { prepareCheckpointDownload } from "@/lib/downloadsApi";
 
 interface Props {
   job: JobRecord;
@@ -122,6 +125,15 @@ const JobCard: React.FC<Props> = ({ job, onStop, onDelete, onPlay }) => {
     onPlay(job, selectedStep);
   };
 
+  const { busy: downloading, download } = useZipDownload();
+  const selectedCheckpoint = checkpoints.find((c) => c.step === selectedStep);
+
+  const handleDownload = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (selectedStep == null) return;
+    void download(() => prepareCheckpointDownload(baseUrl, fetchWithHeaders, job.id, selectedStep));
+  };
+
   const showProgressBar = isRunning;
   const showInferenceRow = checkpoints.length > 0 && selectedStep != null;
 
@@ -211,6 +223,38 @@ const JobCard: React.FC<Props> = ({ job, onStop, onDelete, onPlay }) => {
             >
               <Play className="w-4 h-4" />
             </Button>
+            {selectedCheckpoint?.source === "local" ? (
+              <Button
+                size="icon"
+                variant="outline"
+                onClick={handleDownload}
+                disabled={downloading}
+                aria-label="Download this checkpoint"
+                title="Download this checkpoint as a .zip"
+                className="h-8 w-8 border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white"
+              >
+                {downloading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+              </Button>
+            ) : selectedCheckpoint?.source === "hub" && job.hf_repo_id ? (
+              // Cloud and Hub-imported checkpoints live on Hugging Face: save them from there.
+              <Button
+                asChild
+                size="icon"
+                variant="outline"
+                className="h-8 w-8 border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white"
+              >
+                <a
+                  href={`https://huggingface.co/${job.hf_repo_id}/tree/main`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  aria-label="Download from Hugging Face"
+                  title="Download from Hugging Face"
+                >
+                  <Download className="w-4 h-4" />
+                </a>
+              </Button>
+            ) : null}
           </div>
         ) : null}
       </CardContent>

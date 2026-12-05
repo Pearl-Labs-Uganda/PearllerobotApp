@@ -77,6 +77,13 @@ def test_health_endpoint_returns_dict(client: TestClient) -> None:
     assert isinstance(body, dict)
 
 
+def test_health_endpoint_identifies_launch_lab(client: TestClient) -> None:
+    # main.py looks for this to reuse an already-running Launch Lab.
+    from lerobot.robots.launch_lab.main import HEALTH_APP_ID
+
+    assert client.get("/health").json()["app"] == HEALTH_APP_ID
+
+
 def test_unknown_route_returns_404(client: TestClient) -> None:
     response = client.get("/this-does-not-exist")
     assert response.status_code == 404

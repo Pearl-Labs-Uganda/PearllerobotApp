@@ -6,6 +6,7 @@ import {
   ChevronsUpDown,
   Database,
   Disc,
+  Download,
   ExternalLink,
   Loader2,
   Merge,
@@ -28,7 +29,9 @@ import { useEpisodeDetail, useEpisodes } from "@/hooks/useEpisodes";
 import { useRecording } from "@/hooks/useRecording";
 import { useRobots } from "@/hooks/useRobots";
 import { useToast } from "@/hooks/use-toast";
+import { useZipDownload } from "@/hooks/useZipDownload";
 import { formatDuration } from "@/lib/datasetApi";
+import { prepareDatasetDownload } from "@/lib/downloadsApi";
 import { openHubViewer } from "@/lib/hubViewer";
 import { DatasetItem, MoveDestination, mergeLocalDatasets, getEpisodeTaskStatus, moveEpisodes, setEpisodeTask } from "@/lib/replayApi";
 
@@ -56,6 +59,7 @@ const EditDataset = () => {
   const { datasets, loading: datasetsLoading, refresh } = useDatasets();
   const { baseUrl, fetchWithHeaders } = useApi();
   const { toast } = useToast();
+  const { busy: downloading, download } = useZipDownload();
   const [mergeOpen, setMergeOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
@@ -252,6 +256,19 @@ const EditDataset = () => {
               >
                 <SquareArrowOutUpRight className="h-3.5 w-3.5" />
                 Move episodes
+              </Button>
+            )}
+            {repoId && selectedIsLocal && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void download(() => prepareDatasetDownload(baseUrl, fetchWithHeaders, repoId))}
+                disabled={downloading}
+                title="Save the whole dataset as one .zip"
+                className="h-9 gap-1.5 border-gray-800 bg-gray-950 text-xs text-gray-300 hover:bg-gray-900"
+              >
+                {downloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                {downloading ? "Preparing…" : "Download"}
               </Button>
             )}
             {repoId && selectedSource === "both" && (
