@@ -850,6 +850,9 @@ class JobRegistry:
                     if r.state == "running" and r.runner == "local":
                         raise JobAlreadyRunningError(r.id)
 
+            if target.runner == "local":
+                config = self._ready_local_run(config)
+
             job_id = _generate_job_id(config.policy_type, config.dataset_repo_id)
             job_dir = _job_dir(self._output_root, job_id)
             lerobot_output_dir = str(job_dir / "run")
@@ -896,6 +899,52 @@ class JobRegistry:
             self._runners[job_id] = runner
         self._notify_change()
         return record
+
+    def _ready_local_run(self, config: TrainingRequest) -> TrainingRequest:
+        """Refuse a local run that could only fail at startup, and point a resume at
+        its checkpoint. Caller holds self._lock.
+
+        Both cases used to start a job that died within seconds on a traceback:
+        W&B with no login on this computer, and Resume with no --config_path,
+        which the form has no way to give.
+        """
+        from .train import wandb_login_found
+
+        if config.trackio_enable and not wandb_login_found():
+            raise ValueError(
+                "Weights & Biases isn't logged in on this computer, so this training would stop "
+                'as soon as it started. Turn off "Track with Weights & Biases", or run '
+                "`wandb login` in a terminal and start again."
+            )
+        if config.resume and not config.config_path:
+            config = config.model_copy(update={"config_path": self._resume_config_path(config)})
+        return config
+
+    def _resume_config_path(self, config: TrainingRequest) -> str:
+        """The train_config.json of the latest checkpoint of the most recent local
+        training of this policy on this dataset that saved one. Caller holds self._lock."""
+        from lerobot.configs.train import TRAIN_CONFIG_NAME
+
+        earlier = sorted(
+            (
+                r
+                for r in self._records.values()
+                if r.runner == "local"
+                and r.config.dataset_repo_id == config.dataset_repo_id
+                and r.config.policy_type == config.policy_type
+            ),
+            key=lambda r: r.started_at,
+            reverse=True,
+        )
+        for record in earlier:
+            for checkpoint in reversed(_list_local_checkpoints(record.output_dir)):
+                train_config = Path(checkpoint.ref) / TRAIN_CONFIG_NAME
+                if train_config.is_file():
+                    return str(train_config)
+        raise ValueError(
+            f"No earlier {config.policy_type.upper()} training on {config.dataset_repo_id} saved a "
+            'checkpoint to continue from. Turn off "Resume from Checkpoint" to start a new training.'
+        )
 
     def register_imported(self, source: str, name: str | None = None) -> JobRecord:
         """Register an externally-trained model as a pointer-only pseudo-job.

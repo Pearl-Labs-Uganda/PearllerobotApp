@@ -19,7 +19,10 @@ lives in app/jobs.py.
 """
 
 import json
+import netrc
+import os
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
@@ -234,7 +237,8 @@ def build_training_command(
     # Advanced
     cmd.extend(["--use_policy_training_preset", "true" if request.use_policy_training_preset else "false"])
     if request.config_path:
-        cmd.extend(["--config_path", request.config_path])
+        # One token: validate() finds it with parser.parse_arg, which reads only this form.
+        cmd.append(f"--config_path={request.config_path}")
 
     # HF Jobs: --job.target=<flavor> dispatches the run remotely (lerobot commit #3856).
     # Image/timeout use lerobot's JobConfig defaults. lelab tags its jobs; lerobot always
@@ -257,6 +261,36 @@ def _groot_config_fields() -> set[str]:
     from lerobot.policies.groot.configuration_groot import GrootConfig
 
     return set(getattr(GrootConfig, "__dataclass_fields__", {}))
+
+
+def wandb_login_found() -> bool:
+    """True when the trainer will find Weights & Biases credentials on this computer.
+
+    Looks where wandb itself does: WANDB_API_KEY / WANDB_IDENTITY_TOKEN_FILE, then
+    the netrc file `wandb login` writes ($NETRC, ~/.netrc or ~/_netrc). Without
+    them wandb.init() asks for a key, and in the trainer subprocess, which has no
+    terminal, that ends the run at startup. Offline and disabled modes need no key.
+    """
+    if os.getenv("WANDB_MODE", "").lower() in {"offline", "disabled", "dryrun"}:
+        return True
+    if os.getenv("WANDB_API_KEY") or os.getenv("WANDB_IDENTITY_TOKEN_FILE"):
+        return True
+    if os.getenv("NETRC"):
+        candidates = [Path(os.environ["NETRC"]).expanduser()]
+    else:
+        candidates = [Path.home() / ".netrc", Path.home() / "_netrc"]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            hosts = netrc.netrc(str(path)).hosts
+        except (OSError, netrc.NetrcParseError):
+            return True  # a netrc we can't read: let wandb decide rather than block the run
+        # `wandb login` keys the entry by its server's host: api.wandb.ai, or a
+        # self-hosted server, which we can't list here, so any wandb-looking host counts.
+        if any("wandb" in host for host in hosts):
+            return True
+    return False
 
 
 def cloud_training_supported() -> bool:

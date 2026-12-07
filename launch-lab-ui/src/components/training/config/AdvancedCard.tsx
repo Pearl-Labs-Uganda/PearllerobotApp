@@ -239,15 +239,21 @@ const AdvancedCard: React.FC<ConfigComponentProps> = ({ config, updateConfig }) 
                 Save Checkpoints
               </Label>
             </div>
-            <div className="flex items-center space-x-3">
-              <Switch
-                id="resume"
-                checked={config.resume}
-                onCheckedChange={(checked) => updateConfig('resume', checked)}
-              />
-              <Label htmlFor="resume" className="text-slate-300">
-                Resume from Checkpoint
-              </Label>
+            <div>
+              <div className="flex items-center space-x-3">
+                <Switch
+                  id="resume"
+                  checked={config.resume}
+                  onCheckedChange={(checked) => updateConfig('resume', checked)}
+                />
+                <Label htmlFor="resume" className="text-slate-300">
+                  Resume from Checkpoint
+                </Label>
+              </div>
+              <p className="text-xs text-slate-500 mt-1">
+                Continues your last {config.policy_type.toUpperCase()} training on this dataset
+                from its latest saved checkpoint.
+              </p>
             </div>
           </section>
 

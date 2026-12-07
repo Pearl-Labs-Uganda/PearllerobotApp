@@ -372,3 +372,161 @@ def test_policy_requires_task_true_for_language_or_unknown_policies(policy_type:
     from lerobot.robots.launch_lab.jobs import _policy_requires_task
 
     assert _policy_requires_task(policy_type) is True
+
+
+# -- refusing local runs that can only fail at startup --
+
+
+class _RecordingRunner:
+    """Stands in for LocalJobRunner: records what start() was given, runs nothing."""
+
+    started: list = []
+
+    def __init__(self, metrics, log_file_path=None) -> None:
+        pass
+
+    def start(self, job_id, config, output_dir) -> None:
+        _RecordingRunner.started.append(config)
+
+    def pid(self):
+        return None
+
+    def is_running(self) -> bool:
+        return True
+
+    def returncode(self):
+        return None
+
+    def stream_log_lines(self) -> list:
+        return []
+
+    def tracking_url(self):
+        return None
+
+    def stop(self) -> None:
+        pass
+
+
+@pytest.fixture
+def local_registry(monkeypatch, tmp_path):
+    from lerobot.robots.launch_lab import jobs
+
+    _RecordingRunner.started = []
+    monkeypatch.setattr(jobs, "LocalJobRunner", _RecordingRunner)
+    created = []
+
+    def make():
+        reg = jobs.JobRegistry(tmp_path / "root")
+        created.append(reg)
+        return reg
+
+    yield make
+    for reg in created:
+        reg.shutdown()
+
+
+def _earlier_training(
+    root: Path,
+    job_id: str,
+    dataset: str,
+    steps_saved: list[int],
+    policy: str = "act",
+    started_at: float = 1.0,
+):
+    """Write a finished local training to disk the way the registry persists one."""
+    from lerobot.robots.launch_lab.jobs import JobRecord
+    from lerobot.robots.launch_lab.train import TrainingRequest
+
+    run = root / job_id / "run"
+    for step in steps_saved:
+        pretrained = run / "checkpoints" / f"{step:06d}" / "pretrained_model"
+        _make_pretrained(pretrained)
+        (pretrained / "train_config.json").write_text("{}")
+    record = JobRecord(
+        id=job_id,
+        name=job_id,
+        state="interrupted",
+        config=TrainingRequest(dataset_repo_id=dataset, policy_type=policy),
+        output_dir=str(run),
+        started_at=started_at,
+        runner="local",
+    )
+    (root / job_id).mkdir(parents=True, exist_ok=True)
+    (root / job_id / "job.json").write_text(record.model_dump_json(), encoding="utf-8")
+    return run
+
+
+def test_resume_continues_the_last_checkpoint_of_the_matching_training(local_registry, tmp_path) -> None:
+    from lerobot.robots.launch_lab.train import TrainingRequest
+
+    root = tmp_path / "root"
+    run = _earlier_training(root, "act_mine_1", "local/mine", [1000, 2000])
+    _earlier_training(root, "act_other_22", "local/other", [5000])
+    _earlier_training(root, "diffusion_mine_333", "local/mine", [3000], policy="diffusion")
+
+    local_registry().start(TrainingRequest(dataset_repo_id="local/mine", policy_type="act", resume=True))
+
+    expected = run / "checkpoints" / "002000" / "pretrained_model" / "train_config.json"
+    assert Path(_RecordingRunner.started[0].config_path) == expected.resolve()
+
+
+def test_resume_skips_a_newer_training_that_saved_no_checkpoint(local_registry, tmp_path) -> None:
+    from lerobot.robots.launch_lab.train import TrainingRequest
+
+    root = tmp_path / "root"
+    run = _earlier_training(root, "act_mine_1", "local/mine", [1000])
+    _earlier_training(root, "act_mine_crashed_at_start", "local/mine", [], started_at=2.0)
+
+    local_registry().start(TrainingRequest(dataset_repo_id="local/mine", policy_type="act", resume=True))
+
+    expected = run / "checkpoints" / "001000" / "pretrained_model" / "train_config.json"
+    assert Path(_RecordingRunner.started[0].config_path) == expected.resolve()
+
+
+def test_resume_with_no_checkpoint_to_continue_is_refused(local_registry, tmp_path) -> None:
+    from lerobot.robots.launch_lab.train import TrainingRequest
+
+    _earlier_training(tmp_path / "root", "act_other_1", "local/other", [1000])
+    reg = local_registry()
+
+    with pytest.raises(ValueError, match="Resume from Checkpoint"):
+        reg.start(TrainingRequest(dataset_repo_id="local/mine", policy_type="act", resume=True))
+    assert _RecordingRunner.started == []
+    assert [r.config.dataset_repo_id for r in reg.list()] == ["local/other"]
+
+
+@pytest.fixture
+def no_wandb_login(monkeypatch, tmp_path):
+    for name in ("WANDB_API_KEY", "WANDB_IDENTITY_TOKEN_FILE", "WANDB_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NETRC", str(tmp_path / "no-netrc"))
+
+
+def test_wandb_tracking_without_a_wandb_login_is_refused(local_registry, no_wandb_login) -> None:
+    from lerobot.robots.launch_lab.train import TrainingRequest
+
+    reg = local_registry()
+    with pytest.raises(ValueError, match="wandb login"):
+        reg.start(TrainingRequest(dataset_repo_id="local/mine", trackio_enable=True))
+    assert _RecordingRunner.started == []
+    assert reg.list() == []
+
+
+def test_wandb_tracking_starts_once_logged_in(local_registry, no_wandb_login, monkeypatch, tmp_path) -> None:
+    from lerobot.robots.launch_lab.train import TrainingRequest
+
+    netrc = tmp_path / "no-netrc"
+    netrc.write_text("machine api.wandb.ai\n  login user\n  password abc123\n")
+
+    local_registry().start(TrainingRequest(dataset_repo_id="local/mine", trackio_enable=True))
+    assert len(_RecordingRunner.started) == 1
+
+
+def test_wandb_tracking_starts_with_an_api_key_in_the_environment(
+    local_registry, no_wandb_login, monkeypatch
+) -> None:
+    from lerobot.robots.launch_lab.train import TrainingRequest
+
+    monkeypatch.setenv("WANDB_API_KEY", "abc123")
+    local_registry().start(TrainingRequest(dataset_repo_id="local/mine", trackio_enable=True))
+    assert len(_RecordingRunner.started) == 1

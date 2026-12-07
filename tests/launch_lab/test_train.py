@@ -254,3 +254,17 @@ def test_groot_policy_flags_are_emitted_only_for_groot() -> None:
     assert "--policy.use_relative_actions" not in non_groot
     assert "--policy.relative_exclude_joints" not in non_groot
     assert "--policy.use_bf16" not in non_groot
+
+
+def test_resume_checkpoint_is_passed_where_the_trainer_looks_for_it() -> None:
+    # TrainPipelineConfig.validate() finds the checkpoint with parser.parse_arg, which
+    # only reads the --config_path=<path> form; a separate value token leaves it unset
+    # and the resumed run stops with "A config_path is expected when resuming a run".
+    from lerobot.configs import parser
+    from lerobot.robots.launch_lab.train import TrainingRequest, build_training_command
+
+    path = "C:/Users/me/run/checkpoints/001000/pretrained_model/train_config.json"
+    cmd = build_training_command(
+        TrainingRequest(dataset_repo_id="local/x", resume=True, config_path=path), "out"
+    )
+    assert parser.parse_arg("config_path", cmd[3:]) == path

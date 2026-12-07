@@ -101,16 +101,21 @@ const EssentialsCard: React.FC<EssentialsCardProps> = ({ config, updateConfig, d
             />
           </div>
 
-          <div className="flex items-center space-x-3 pt-6">
-            <Switch
-              id="trackio_enable"
-              checked={config.trackio_enable}
-              onCheckedChange={(checked) => updateConfig('trackio_enable', checked)}
-              className=""
-            />
-            <Label htmlFor="trackio_enable" className="text-slate-300">
-              Track with Weights & Biases
-            </Label>
+          <div className="pt-6">
+            <div className="flex items-center space-x-3">
+              <Switch
+                id="trackio_enable"
+                checked={config.trackio_enable}
+                onCheckedChange={(checked) => updateConfig('trackio_enable', checked)}
+                className=""
+              />
+              <Label htmlFor="trackio_enable" className="text-slate-300">
+                Track with Weights & Biases
+              </Label>
+            </div>
+            <p className="text-xs text-slate-500 mt-1">
+              Optional. Needs <code>wandb login</code> on this computer first.
+            </p>
           </div>
         </div>
 
