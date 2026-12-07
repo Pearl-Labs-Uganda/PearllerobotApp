@@ -828,8 +828,7 @@ def record_with_web_events(cfg: RecordConfig, web_events: dict, web_method: bool
             cfg.dataset.repo_id,
             root=cfg.dataset.root,
             batch_encoding_size=cfg.dataset.video_encoding_batch_size,
-            rgb_encoder=cfg.dataset.rgb_encoder,
-            depth_encoder=cfg.dataset.depth_encoder,
+            vcodec=cfg.dataset.vcodec,
             streaming_encoding=cfg.dataset.streaming_encoding,
             encoder_queue_maxsize=cfg.dataset.encoder_queue_maxsize,
             encoder_threads=cfg.dataset.encoder_threads,
@@ -851,8 +850,7 @@ def record_with_web_events(cfg: RecordConfig, web_events: dict, web_method: bool
             image_writer_processes=cfg.dataset.num_image_writer_processes,
             image_writer_threads=cfg.dataset.num_image_writer_threads_per_camera * len(robot.cameras),
             batch_encoding_size=cfg.dataset.video_encoding_batch_size,
-            rgb_encoder=cfg.dataset.rgb_encoder,
-            depth_encoder=cfg.dataset.depth_encoder,
+            vcodec=cfg.dataset.vcodec,
             streaming_encoding=cfg.dataset.streaming_encoding,
             encoder_queue_maxsize=cfg.dataset.encoder_queue_maxsize,
             encoder_threads=cfg.dataset.encoder_threads,
@@ -1002,13 +1000,18 @@ def record_with_web_events(cfg: RecordConfig, web_events: dict, web_method: bool
                 )
                 # Reset our tracking flag
                 web_events["_exit_early_triggered"] = False
-            else:
-                # Recording completed due to timeout - trigger re-record behavior
-                logger.info("⏰ RECORDING PHASE COMPLETED DUE TO TIMEOUT - triggering re-record")
-                print(
-                    f"⏰ STATUS CHANGE: Recording timeout reached for episode {current_episode} - re-recording"
-                )
+            elif web_events["stop_recording"]:
+                # Stop mid-take ends the session without this unfinished take:
+                # only saved episodes are kept. Drop it the way a re-record does.
+                logger.info("🛑 STOP RECORDING requested mid-episode - discarding this take")
                 web_events["rerecord_episode"] = True
+            else:
+                # The take ran its full episode time: keep it, as lerobot-record
+                # does and as the page's auto-advance cue tells the user. Treating
+                # this as a re-record discarded every take nobody ended by hand,
+                # so a session could run forever on episode 1 and save nothing.
+                logger.info("⏰ EPISODE TIME LIMIT REACHED - proceeding to save episode")
+                print(f"⏰ STATUS CHANGE: Episode {current_episode} time limit reached - saving")
 
             # Handle rerecord logic first (before saving)
             if web_events["rerecord_episode"]:

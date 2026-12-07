@@ -388,6 +388,48 @@ def test_resume_reopens_the_dataset_in_the_local_cache(
     assert dataset.meta.total_episodes == EPISODES
 
 
+class _ReachedDatasetError(Exception):
+    """Raised by the dataset spy so the recording stops before any hardware."""
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_recording_opens_the_dataset_with_this_lerobots_arguments(
+    tmp_lerobot_home, monkeypatch: pytest.MonkeyPatch, resume: bool
+) -> None:
+    """The kwargs record_with_web_events hands LeRobotDataset.create/resume must
+    be ones the bundled LeRobot accepts, read from the config fields it has."""
+    import inspect
+    from types import SimpleNamespace
+
+    import lerobot.robots.launch_lab.record as record
+    from lerobot.datasets import LeRobotDataset
+
+    method = "resume" if resume else "create"
+    real = inspect.signature(getattr(LeRobotDataset, method))
+    seen: dict = {}
+
+    def spy(*args, **kwargs):
+        real.bind(*args, **kwargs)  # TypeError on any argument this LeRobot lacks
+        seen.update(kwargs)
+        raise _ReachedDatasetError
+
+    monkeypatch.setattr(LeRobotDataset, method, spy)
+    robot = SimpleNamespace(
+        name="so101_follower",
+        action_features={"shoulder_pan.pos": float},
+        observation_features={"shoulder_pan.pos": float},
+        cameras={},
+    )
+    monkeypatch.setattr("lerobot.robots.make_robot_from_config", lambda cfg: robot)
+    monkeypatch.setattr(record, "setup_calibration_files", lambda leader, follower: ("leader", "follower"))
+    request = _resume_request("local/ds").model_copy(update={"resume": resume})
+    config = record.create_record_config(request)
+
+    with pytest.raises(_ReachedDatasetError):
+        record.record_with_web_events(config, web_events={}, web_method=True)
+    assert seen["vcodec"] == config.dataset.vcodec
+
+
 def test_resume_refuses_an_unreadable_dataset_before_the_robot(
     tmp_lerobot_home, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -463,3 +505,81 @@ def test_handle_delete_dataset_hub_failure_keeps_local_copy(
 
     assert result["success"] is False
     assert dataset_dir.exists()
+
+
+def _run_session(monkeypatch: pytest.MonkeyPatch, record_loop, num_episodes: int) -> MagicMock:
+    """Run record_with_web_events on fake devices with `record_loop` standing in
+    for LeRobot's, and return the fake dataset it recorded into."""
+    import lerobot.robots.launch_lab.record as record
+    from lerobot.datasets import LeRobotDataset
+
+    # The session writes these module globals; let monkeypatch put them back.
+    for name in ("current_phase", "phase_start_time", "current_episode", "saved_episodes", "current_robot"):
+        monkeypatch.setattr(record, name, getattr(record, name))
+    dataset = MagicMock(num_episodes=0)
+    monkeypatch.setattr(LeRobotDataset, "create", lambda *args, **kwargs: dataset)
+    robot = MagicMock(
+        action_features={"shoulder_pan.pos": float},
+        observation_features={"shoulder_pan.pos": float},
+        cameras={},
+    )
+    robot.name = "so101_follower"
+    monkeypatch.setattr("lerobot.robots.make_robot_from_config", lambda cfg: robot)
+    monkeypatch.setattr("lerobot.teleoperators.make_teleoperator_from_config", lambda cfg: MagicMock())
+    monkeypatch.setattr("lerobot.utils.utils.log_say", lambda *args, **kwargs: None)
+    monkeypatch.setattr(record, "safe_disconnect_device", lambda *args, **kwargs: None)
+    monkeypatch.setattr(record, "setup_calibration_files", lambda leader, follower: ("leader", "follower"))
+    monkeypatch.setattr("lerobot.scripts.lerobot_record.record_loop", record_loop)
+    request = _resume_request("local/ds").model_copy(
+        update={"resume": False, "num_episodes": num_episodes, "reset_time_s": 0}
+    )
+    config = record.create_record_config(request)
+    events = {"exit_early": False, "stop_recording": False, "rerecord_episode": False}
+
+    record.record_with_web_events(config, web_events=events)
+    return dataset
+
+
+def test_an_episode_that_runs_to_its_time_limit_is_saved(
+    tmp_lerobot_home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the episode timer runs out without End Episode, the take is kept, as
+    in `lerobot-record` and as the page's auto-advance cue promises. It used to
+    be thrown away and episode 1 re-recorded forever, so nothing was saved."""
+    from types import SimpleNamespace
+
+    import lerobot.robots.launch_lab.record as record
+
+    takes = SimpleNamespace(count=0)
+
+    def record_loop(**kwargs) -> None:
+        # Every call returns as if control_time_s ran out: nobody pressed anything.
+        if kwargs.get("dataset") is not None:
+            takes.count += 1
+            if takes.count > 4:  # the old code never got past episode 1
+                kwargs["events"]["stop_recording"] = True
+
+    dataset = _run_session(monkeypatch, record_loop, num_episodes=2)
+
+    assert dataset.save_episode.call_count == 2
+    assert takes.count == 2
+    assert record.saved_episodes == 2
+
+
+def test_stop_during_a_take_drops_it_and_ends_the_session(
+    tmp_lerobot_home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop mid-take keeps only the episodes already saved, as its dialog says."""
+    import lerobot.robots.launch_lab.record as record
+
+    def record_loop(**kwargs) -> None:
+        if kwargs.get("dataset") is not None:
+            monkeypatch.setattr(record, "recording_events", kwargs["events"])
+            monkeypatch.setattr(record, "recording_active", True)
+            record.handle_stop_recording()
+
+    dataset = _run_session(monkeypatch, record_loop, num_episodes=2)
+
+    dataset.save_episode.assert_not_called()
+    dataset.clear_episode_buffer.assert_called_once()
+    assert record.saved_episodes == 0
